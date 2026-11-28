@@ -922,6 +922,49 @@ func (session *Session) CallMedia(_ context.Context, id string) (vowifi.CallMedi
 	return call.media, nil
 }
 
+func (session *Session) SendDTMF(ctx context.Context, id, digits string) error {
+	digits = strings.TrimSpace(digits)
+	if digits == "" || len(digits) > 32 {
+		return errors.New("ims: DTMF digits must contain 1 to 32 characters")
+	}
+	for _, digit := range digits {
+		if _, ok := dtmfEventCode(digit); !ok {
+			return fmt.Errorf("ims: unsupported DTMF digit %q", digit)
+		}
+	}
+	session.callMu.Lock()
+	call := session.calls[strings.TrimSpace(id)]
+	if call == nil {
+		session.callMu.Unlock()
+		return ErrCallNotFound
+	}
+	if call.public.State != "active" || call.media == nil || !call.media.ready() {
+		session.callMu.Unlock()
+		return ErrCallState
+	}
+	media := call.media
+	session.callMu.Unlock()
+
+	for index, digit := range digits {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := media.SendDTMF(digit); err != nil {
+			return err
+		}
+		if index+1 < len(digits) {
+			timer := time.NewTimer(60 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return nil
+}
+
 func (session *Session) finishCall(id, state string, code int, reason string) {
 	now := time.Now().UTC()
 	var media *rtpMedia

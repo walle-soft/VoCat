@@ -475,6 +475,12 @@ type CallMediaController interface {
 	CallMedia(context.Context, string) (CallMedia, error)
 }
 
+// CallDTMFController is optional so signalling-only IMS implementations stay
+// compatible. It sends RFC 4733 telephone-event digits on an active call.
+type CallDTMFController interface {
+	SendDTMF(context.Context, string, string) error
+}
+
 // PhoneStore persists a number only after it was explicitly associated by IMS.
 type PhoneStore interface {
 	SaveAssociatedNumber(context.Context, PhoneRecord) error

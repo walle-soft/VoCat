@@ -1,11 +1,23 @@
 class PcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._ratio = sampleRate / 8000;
+    this._configure(8000);
+    this.port.onmessage = (event) => {
+      const msg = event.data;
+      if (msg && typeof msg === "object" && msg.type === "config" && typeof msg.sampleRate === "number") {
+        this._configure(msg.sampleRate);
+      }
+    };
+  }
+
+  _configure(targetRate) {
+    const rate = targetRate === 16000 ? 16000 : 8000;
+    this._targetRate = rate;
+    this._ratio = sampleRate / rate;
     this._acc = 0;
     this._count = 0;
     this._phase = 0;
-    this._out = new Int16Array(160);
+    this._out = new Int16Array(Math.round(rate * 0.02)); // 20ms frame: 160 @ 8kHz, 320 @ 16kHz
     this._outIndex = 0;
   }
 
@@ -37,26 +49,22 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 class PcmPlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._cap = 8000;
-    this._ring = new Float32Array(this._cap);
-    this._readPos = 0;
-    this._writePos = 0;
-    this._available = 0;
-    this._primed = false;
-    this._frac = 0;
-    this._step = 8000 / sampleRate;
-    this._curSample = 0;
-    this._nextSample = 0;
-    this._hasSample = false;
+    this._configure(8000);
 
     this.port.onmessage = (event) => {
-      const buf = event.data;
+      const data = event.data;
+      if (data && typeof data === "object" && !(data instanceof ArrayBuffer)) {
+        if (data.type === "config" && typeof data.sampleRate === "number") {
+          this._configure(data.sampleRate);
+        }
+        return;
+      }
+      const buf = data;
       if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
       const view = new DataView(buf);
       const n = Math.floor(buf.byteLength / 2);
-      const maxBuffered = 2800;
-      if (this._available + n > maxBuffered) {
-        const drop = this._available + n - 1000;
+      if (this._available + n > this._maxBuffered) {
+        const drop = this._available + n - this._dropTarget;
         if (drop > 0 && drop <= this._available) {
           this._readPos = (this._readPos + drop) % this._cap;
           this._available -= drop;
@@ -71,10 +79,29 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
         this._writePos = (this._writePos + 1) % this._cap;
         this._available++;
       }
-      if (!this._primed && this._available >= 800) {
+      if (!this._primed && this._available >= this._primeSamples) {
         this._primed = true;
       }
     };
+  }
+
+  _configure(targetRate) {
+    const rate = targetRate === 16000 ? 16000 : 8000;
+    this._targetRate = rate;
+    this._cap = rate; // 1 second ring buffer
+    this._ring = new Float32Array(this._cap);
+    this._readPos = 0;
+    this._writePos = 0;
+    this._available = 0;
+    this._primed = false;
+    this._frac = 0;
+    this._step = rate / sampleRate;
+    this._primeSamples = Math.round(rate * 0.1); // 100ms pre-buffer
+    this._maxBuffered = Math.round(rate * 0.35); // 350ms ceiling
+    this._dropTarget = Math.round(rate * 0.125); // 125ms trim target
+    this._curSample = 0;
+    this._nextSample = 0;
+    this._hasSample = false;
   }
 
   _popSample() {

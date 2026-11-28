@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -11,13 +12,23 @@ import (
 	"github.com/coder/websocket"
 
 	"vocat/internal/store"
+	"vocat/internal/vowifi"
 )
 
 const maxCallMediaMessage = 16 << 10
 
+type callMediaConfigMessage struct {
+	Type       string `json:"type"`
+	Codec      string `json:"codec"`
+	SampleRate int    `json:"sample_rate"`
+	Channels   int    `json:"channels"`
+	FrameMs    int    `json:"frame_ms"`
+}
+
 // handleCallMedia upgrades an authenticated same-origin request to a binary
-// PCM bridge. Each WebSocket message contains little-endian signed 16-bit,
-// 8 kHz, mono samples. RTP and codec details remain inside the IMS provider.
+// PCM bridge. On connect it sends one JSON text config frame announcing the
+// negotiated codec and sample rate (8000 Hz for G.711, 16000 Hz for AMR-WB),
+// followed by binary little-endian signed 16-bit mono PCM frames.
 func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config store.Device) bool {
 	if !requireMethod(w, r, http.MethodGet) {
 		return true
@@ -51,6 +62,20 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer connection.Close(websocket.StatusNormalClosure, "call media closed")
+
+	sampleRate := 8000
+	if provider, ok := media.(vowifi.CallMediaSampleRate); ok && provider.SampleRate() > 0 {
+		sampleRate = provider.SampleRate()
+	}
+	if cfgBytes, marshalErr := json.Marshal(callMediaConfigMessage{
+		Type:       "config",
+		Codec:      media.Codec(),
+		SampleRate: sampleRate,
+		Channels:   1,
+		FrameMs:    20,
+	}); marshalErr == nil {
+		_ = connection.Write(ctx, websocket.MessageText, cfgBytes)
+	}
 
 	downlink := make(chan error, 1)
 	go func() {

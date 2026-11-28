@@ -85,7 +85,7 @@ export function DeviceVoiceTab({
   const [muted, setMuted] = useState(false);
   const [audioState, setAudioState] = useState<VoiceAudioState>("idle");
   const [audioError, setAudioError] = useState("");
-  const [audioStats, setAudioStats] = useState({ rxFrames: 0, txFrames: 0, audioSuspended: false });
+  const [audioStats, setAudioStats] = useState({ rxFrames: 0, txFrames: 0, audioSuspended: false, codec: "", sampleRate: 8000 });
   const [dtmfSent, setDtmfSent] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -399,7 +399,7 @@ export function DeviceVoiceTab({
                 <span className="inline-flex items-center gap-1">
                   <Speaker2Regular className="h-3.5 w-3.5" />
                   {audioState === "connected"
-                    ? `${audioError ? `${t("浏览器语音已连接")} · ${audioError}` : t("浏览器实时语音已连接（8kHz PCM）")} (RX:${audioStats.rxFrames} / TX:${audioStats.txFrames})`
+                    ? `${audioError ? `${t("浏览器语音已连接")} · ${audioError}` : `${t("浏览器实时语音已连接")}（${audioStats.codec ? `${audioStats.codec} ` : ""}${Math.round(audioStats.sampleRate / 1000)}kHz PCM）`} (RX:${audioStats.rxFrames} / TX:${audioStats.txFrames})`
                     : audioState === "connecting"
                       ? t("正在建立浏览器语音通道...")
                       : audioState === "error"

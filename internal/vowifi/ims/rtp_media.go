@@ -12,12 +12,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	amrwb "github.com/VoiceBlender/goamr-wb"
 )
 
 const (
 	rtpClockRate     = 8000
 	rtpPacketSamples = 160
 )
+
+type sdpCodecInfo struct {
+	name      string
+	clockRate int
+}
 
 type rtpMedia struct {
 	conn *net.UDPConn
@@ -27,14 +34,23 @@ type rtpMedia struct {
 	codec           string
 	payloadType     byte
 	dtmfPayloadType byte
+	dtmfClockRate   int
+	sampleRate      int
+	packetSamples   int
+	fmtp            string
 
 	writeMu       sync.Mutex
+	amrEnc        *amrwb.Encoder
+	amrLastCMR    amrwb.Mode
 	pending       []int16
 	sequence      uint16
 	timestamp     uint32
 	ssrc          uint32
 	lastWrite     time.Time
 	keepaliveOnce sync.Once
+
+	decMu  sync.Mutex
+	amrDec *amrwb.Decoder
 
 	downlink chan []int16
 	closed   chan struct{}
@@ -53,9 +69,16 @@ func newRTPMedia(local net.IP) (*rtpMedia, error) {
 		return nil, fmt.Errorf("ims: initialize RTP state: %w", err)
 	}
 	media := &rtpMedia{
-		conn: connection, sequence: binary.BigEndian.Uint16(seed[:2]),
-		timestamp: binary.BigEndian.Uint32(seed[2:6]), ssrc: binary.BigEndian.Uint32(seed[6:]),
-		downlink: make(chan []int16, 64), closed: make(chan struct{}),
+		conn:          connection,
+		sampleRate:    rtpClockRate,
+		packetSamples: rtpPacketSamples,
+		dtmfClockRate: rtpClockRate,
+		amrLastCMR:    amrwb.NoModeRequest,
+		sequence:      binary.BigEndian.Uint16(seed[:2]),
+		timestamp:     binary.BigEndian.Uint32(seed[2:6]),
+		ssrc:          binary.BigEndian.Uint32(seed[6:]),
+		downlink:      make(chan []int16, 64),
+		closed:        make(chan struct{}),
 	}
 	go media.receive()
 	return media, nil
@@ -65,6 +88,24 @@ func (media *rtpMedia) Codec() string {
 	media.mu.RLock()
 	defer media.mu.RUnlock()
 	return media.codec
+}
+
+func (media *rtpMedia) SampleRate() int {
+	media.mu.RLock()
+	defer media.mu.RUnlock()
+	if media.sampleRate > 0 {
+		return media.sampleRate
+	}
+	return rtpClockRate
+}
+
+func (media *rtpMedia) frameSamples() int {
+	media.mu.RLock()
+	defer media.mu.RUnlock()
+	if media.packetSamples > 0 {
+		return media.packetSamples
+	}
+	return rtpPacketSamples
 }
 
 func (media *rtpMedia) ready() bool {
@@ -87,8 +128,7 @@ func (media *rtpMedia) remoteIP() net.IP {
 // browser uplink audio has been written for >450ms (e.g. muted / listen-only).
 func (media *rtpMedia) ensureKeepalive() {
 	media.keepaliveOnce.Do(func() {
-		silence := make([]int16, rtpPacketSamples)
-		_ = media.WritePCM(silence)
+		_ = media.WritePCM(make([]int16, media.frameSamples()))
 		go func() {
 			ticker := time.NewTicker(500 * time.Millisecond)
 			defer ticker.Stop()
@@ -101,7 +141,7 @@ func (media *rtpMedia) ensureKeepalive() {
 					idle := time.Since(media.lastWrite) >= 450*time.Millisecond
 					media.writeMu.Unlock()
 					if idle {
-						_ = media.WritePCM(silence)
+						_ = media.WritePCM(make([]int16, media.frameSamples()))
 					}
 				}
 			}
@@ -110,9 +150,15 @@ func (media *rtpMedia) ensureKeepalive() {
 }
 
 func (media *rtpMedia) offerSDP(local net.IP) []byte {
-	return media.buildSDP(local, "8 0 100", []string{
+	return media.buildSDP(local, "104 105 8 0 101 100", []string{
+		"a=rtpmap:104 AMR-WB/16000",
+		"a=fmtp:104 octet-aligned=1;mode-change-capability=2;max-red=220",
+		"a=rtpmap:105 AMR-WB/16000",
+		"a=fmtp:105 octet-aligned=0;mode-change-capability=2;max-red=220",
 		"a=rtpmap:8 PCMA/8000",
 		"a=rtpmap:0 PCMU/8000",
+		"a=rtpmap:101 telephone-event/16000",
+		"a=fmtp:101 0-15",
 		"a=rtpmap:100 telephone-event/8000",
 		"a=fmtp:100 0-15",
 	})
@@ -121,22 +167,31 @@ func (media *rtpMedia) offerSDP(local net.IP) []byte {
 func (media *rtpMedia) answerSDP(local net.IP) []byte {
 	media.mu.RLock()
 	codec, payload, dtmfPT := media.codec, media.payloadType, media.dtmfPayloadType
+	rate, dtmfRate, fmtp := media.sampleRate, media.dtmfClockRate, media.fmtp
 	media.mu.RUnlock()
 	if codec == "" {
 		return media.offerSDP(local)
 	}
-	rate := 8000
-	if codec == "AMR-WB" {
-		rate = 16000
+	if rate <= 0 {
+		rate = 8000
+		if codec == "AMR-WB" {
+			rate = 16000
+		}
+	}
+	if dtmfRate <= 0 {
+		dtmfRate = 8000
 	}
 	formats := strconv.Itoa(int(payload))
 	attrs := []string{
 		fmt.Sprintf("a=rtpmap:%d %s/%d", payload, codec, rate),
 	}
+	if fmtp != "" {
+		attrs = append(attrs, fmt.Sprintf("a=fmtp:%d %s", payload, fmtp))
+	}
 	if dtmfPT > 0 {
 		formats += " " + strconv.Itoa(int(dtmfPT))
 		attrs = append(attrs,
-			fmt.Sprintf("a=rtpmap:%d telephone-event/8000", dtmfPT),
+			fmt.Sprintf("a=rtpmap:%d telephone-event/%d", dtmfPT, dtmfRate),
 			fmt.Sprintf("a=fmtp:%d 0-15", dtmfPT),
 		)
 	}
@@ -168,12 +223,14 @@ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []strin
 	}
 	if attributes == nil {
 		lines = append(lines,
+			"a=rtpmap:104 AMR-WB/16000",
+			"a=fmtp:104 octet-aligned=1;mode-change-capability=2;max-red=220",
+			"a=rtpmap:105 AMR-WB/16000",
+			"a=fmtp:105 octet-aligned=0;mode-change-capability=2;max-red=220",
 			"a=rtpmap:8 PCMA/8000",
 			"a=rtpmap:0 PCMU/8000",
-			"a=rtpmap:104 AMR-WB/16000",
-			"a=fmtp:104 mode-change-capability=2;max-red=220",
-			"a=rtpmap:102 AMR/8000",
-			"a=fmtp:102 mode-change-capability=2;max-red=220",
+			"a=rtpmap:101 telephone-event/16000",
+			"a=fmtp:101 0-15",
 			"a=rtpmap:100 telephone-event/8000",
 			"a=fmtp:100 0-15",
 		)
@@ -184,43 +241,128 @@ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []strin
 	return []byte(strings.Join(lines, "\r\n"))
 }
 
+func parseAMRWBFmtp(raw string) (amrwb.EncoderConfig, amrwb.DecoderConfig) {
+	encCfg := amrwb.EncoderConfig{
+		Mode: amrwb.Mode2385,
+	}
+	decCfg := amrwb.DecoderConfig{}
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		val = strings.TrimSpace(val)
+		switch key {
+		case "octet-aligned":
+			if val == "1" {
+				encCfg.OctetAligned = true
+				decCfg.OctetAligned = true
+			}
+		case "crc":
+			if val == "1" {
+				encCfg.CRC = true
+				encCfg.OctetAligned = true
+				decCfg.CRC = true
+				decCfg.OctetAligned = true
+			}
+		case "robust-sorting":
+			if val == "1" {
+				encCfg.RobustSorting = true
+				encCfg.OctetAligned = true
+				decCfg.RobustSorting = true
+				decCfg.OctetAligned = true
+			}
+		case "mode-change-period":
+			if n, err := strconv.Atoi(val); err == nil && n == 2 {
+				encCfg.ModeChangePeriod = 2
+			}
+		case "mode-change-neighbor":
+			if val == "1" {
+				encCfg.ModeChangeNeighbor = true
+			}
+		case "mode-set":
+			var modes []amrwb.Mode
+			highest := amrwb.Mode(-1)
+			for _, tok := range strings.Split(val, ",") {
+				n, err := strconv.Atoi(strings.TrimSpace(tok))
+				if err != nil {
+					continue
+				}
+				m := amrwb.Mode(n)
+				if m.Valid() {
+					modes = append(modes, m)
+					if m > highest {
+						highest = m
+					}
+				}
+			}
+			if len(modes) > 0 {
+				encCfg.ModeSet = modes
+				encCfg.Mode = highest
+			}
+		}
+	}
+	return encCfg, decCfg
+}
+
 func (media *rtpMedia) configureRemote(body []byte) error {
-	address, port, formats, mappings, err := parseAudioSDP(body)
+	address, port, formats, mappings, fmtps, err := parseAudioSDP(body)
 	if err != nil {
 		return err
 	}
-	var codec string
-	var payload byte
+	var amrwbPT byte
+	var amrwbFound bool
+	var g711Codec string
+	var g711PT byte
 	var fallbackCodec string
 	var fallbackPayload byte
-	var dtmfPT byte
+	var dtmf8kPT, dtmf16kPT byte
+
 	for _, value := range formats {
 		parsed, parseErr := strconv.Atoi(value)
 		if parseErr != nil || parsed < 0 || parsed > 127 {
 			continue
 		}
-		name := strings.ToUpper(mappings[parsed])
+		info := mappings[parsed]
+		name := strings.ToUpper(info.name)
+		clock := info.clockRate
 		if name == "" {
 			switch parsed {
 			case 0:
-				name = "PCMU"
+				name, clock = "PCMU", 8000
 			case 8:
-				name = "PCMA"
+				name, clock = "PCMA", 8000
 			case 100:
-				name = "TELEPHONE-EVENT"
+				name, clock = "TELEPHONE-EVENT", 8000
 			default:
 				name = fmt.Sprintf("PAYLOAD-%d", parsed)
 			}
 		}
 		if name == "TELEPHONE-EVENT" {
-			if dtmfPT == 0 {
-				dtmfPT = byte(parsed)
+			if clock == 16000 {
+				if dtmf16kPT == 0 {
+					dtmf16kPT = byte(parsed)
+				}
+			} else if dtmf8kPT == 0 {
+				dtmf8kPT = byte(parsed)
+			}
+			continue
+		}
+		if name == "AMR-WB" {
+			if !amrwbFound {
+				amrwbFound = true
+				amrwbPT = byte(parsed)
 			}
 			continue
 		}
 		if name == "PCMA" || name == "PCMU" {
-			if codec == "" {
-				codec, payload = name, byte(parsed)
+			if g711Codec == "" {
+				g711Codec, g711PT = name, byte(parsed)
 			}
 			continue
 		}
@@ -228,10 +370,47 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 			fallbackCodec, fallbackPayload = name, byte(parsed)
 		}
 	}
-	if codec == "" {
-		codec, payload = fallbackCodec, fallbackPayload
-	}
-	if codec == "" && len(formats) > 0 {
+
+	var codec string
+	var payload byte
+	var fmtp string
+	sampleRate := rtpClockRate
+	packetSamples := rtpPacketSamples
+	var dtmfPT byte
+	dtmfClockRate := rtpClockRate
+
+	switch {
+	case amrwbFound:
+		codec = "AMR-WB"
+		payload = amrwbPT
+		fmtp = strings.TrimSpace(fmtps[int(amrwbPT)])
+		sampleRate = amrwb.SampleRate
+		packetSamples = amrwb.FrameSamples
+		if dtmf16kPT > 0 {
+			dtmfPT = dtmf16kPT
+			dtmfClockRate = 16000
+		} else if dtmf8kPT > 0 {
+			dtmfPT = dtmf8kPT
+			dtmfClockRate = 8000
+		}
+	case g711Codec != "":
+		codec = g711Codec
+		payload = g711PT
+		if dtmf8kPT > 0 {
+			dtmfPT = dtmf8kPT
+			dtmfClockRate = 8000
+		} else if dtmf16kPT > 0 {
+			dtmfPT = dtmf16kPT
+			dtmfClockRate = 16000
+		}
+	case fallbackCodec != "":
+		codec = fallbackCodec
+		payload = fallbackPayload
+		if dtmf8kPT > 0 {
+			dtmfPT = dtmf8kPT
+			dtmfClockRate = 8000
+		}
+	case len(formats) > 0:
 		if parsed, parseErr := strconv.Atoi(formats[0]); parseErr == nil && parsed >= 0 && parsed <= 127 {
 			codec, payload = fmt.Sprintf("PAYLOAD-%d", parsed), byte(parsed)
 		}
@@ -239,23 +418,61 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 	if codec == "" {
 		return errors.New("ims: remote SDP has no usable audio format")
 	}
+
+	media.mu.RLock()
+	sameAMRWB := codec == "AMR-WB" && media.codec == "AMR-WB" && media.payloadType == payload && media.fmtp == fmtp
+	media.mu.RUnlock()
+
+	if codec == "AMR-WB" && !sameAMRWB {
+		encCfg, decCfg := parseAMRWBFmtp(fmtp)
+		enc, encErr := amrwb.NewEncoder(encCfg)
+		if encErr != nil {
+			return fmt.Errorf("ims: init AMR-WB encoder: %w", encErr)
+		}
+		dec := amrwb.NewDecoder(decCfg)
+		media.writeMu.Lock()
+		media.amrEnc = enc
+		media.amrLastCMR = amrwb.NoModeRequest
+		media.pending = nil
+		media.writeMu.Unlock()
+
+		media.decMu.Lock()
+		media.amrDec = dec
+		media.decMu.Unlock()
+	} else if codec != "AMR-WB" {
+		media.writeMu.Lock()
+		media.amrEnc = nil
+		media.amrLastCMR = amrwb.NoModeRequest
+		media.writeMu.Unlock()
+
+		media.decMu.Lock()
+		media.amrDec = nil
+		media.decMu.Unlock()
+	}
+
 	media.mu.Lock()
 	media.remote = &net.UDPAddr{IP: address, Port: port}
 	media.codec = codec
 	media.payloadType = payload
 	media.dtmfPayloadType = dtmfPT
+	media.dtmfClockRate = dtmfClockRate
+	media.sampleRate = sampleRate
+	media.packetSamples = packetSamples
+	media.fmtp = fmtp
 	media.mu.Unlock()
 	return nil
 }
 
-func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]sdpCodecInfo, map[int]string, error) {
 	var sessionIP, mediaIP net.IP
 	var port int
 	var formats []string
-	mappings := make(map[int]string)
+	mappings := make(map[int]sdpCodecInfo)
+	fmtps := make(map[int]string)
 	inAudio := false
 	for _, raw := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(raw)
+		lower := strings.ToLower(line)
 		switch {
 		case strings.HasPrefix(line, "m="):
 			fields := strings.Fields(strings.TrimPrefix(line, "m="))
@@ -274,12 +491,26 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
 					sessionIP = ip
 				}
 			}
-		case inAudio && strings.HasPrefix(strings.ToLower(line), "a=rtpmap:"):
-			fields := strings.Fields(strings.TrimPrefix(line, "a=rtpmap:"))
-			if len(fields) == 2 {
+		case inAudio && strings.HasPrefix(lower, "a=rtpmap:"):
+			rest := strings.TrimSpace(line[len("a=rtpmap:"):])
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 {
 				pt, parseErr := strconv.Atoi(fields[0])
 				if parseErr == nil {
-					mappings[pt] = strings.Split(fields[1], "/")[0]
+					parts := strings.Split(fields[1], "/")
+					clock := 0
+					if len(parts) >= 2 {
+						clock, _ = strconv.Atoi(parts[1])
+					}
+					mappings[pt] = sdpCodecInfo{name: parts[0], clockRate: clock}
+				}
+			}
+		case inAudio && strings.HasPrefix(lower, "a=fmtp:"):
+			rest := strings.TrimSpace(line[len("a=fmtp:"):])
+			ptStr, params, ok := strings.Cut(rest, " ")
+			if ok {
+				if pt, parseErr := strconv.Atoi(strings.TrimSpace(ptStr)); parseErr == nil {
+					fmtps[pt] = strings.TrimSpace(params)
 				}
 			}
 		}
@@ -288,9 +519,9 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
 		mediaIP = sessionIP
 	}
 	if mediaIP == nil || port < 1 || port > 65535 || len(formats) == 0 {
-		return nil, 0, nil, nil, errors.New("ims: remote SDP has no usable audio endpoint")
+		return nil, 0, nil, nil, nil, errors.New("ims: remote SDP has no usable audio endpoint")
 	}
-	return mediaIP, port, formats, mappings, nil
+	return mediaIP, port, formats, mappings, fmtps, nil
 }
 
 func (media *rtpMedia) ReadPCM(ctx context.Context) ([]int16, error) {
@@ -308,36 +539,64 @@ func (media *rtpMedia) WritePCM(samples []int16) error {
 	media.mu.RLock()
 	var remote *net.UDPAddr
 	if media.remote != nil {
-		copy := *media.remote
-		remote = &copy
+		copyAddr := *media.remote
+		remote = &copyAddr
 	}
 	codec, payload := media.codec, media.payloadType
+	frameSamples := media.packetSamples
 	media.mu.RUnlock()
 	if remote == nil || codec == "" {
 		return errors.New("ims: RTP media is not negotiated")
 	}
+	if frameSamples <= 0 {
+		frameSamples = rtpPacketSamples
+	}
 	media.writeMu.Lock()
 	defer media.writeMu.Unlock()
 	media.pending = append(media.pending, samples...)
-	for len(media.pending) >= rtpPacketSamples {
-		packet := make([]byte, 12+rtpPacketSamples)
-		packet[0], packet[1] = 0x80, payload
-		binary.BigEndian.PutUint16(packet[2:4], media.sequence)
-		binary.BigEndian.PutUint32(packet[4:8], media.timestamp)
-		binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
-		for index, sample := range media.pending[:rtpPacketSamples] {
-			if codec == "PCMA" {
-				packet[12+index] = linearToALaw(sample)
-			} else {
-				packet[12+index] = linearToMuLaw(sample)
+	for len(media.pending) >= frameSamples {
+		frame := media.pending[:frameSamples]
+		if codec == "AMR-WB" && media.amrEnc != nil {
+			encoded, err := media.amrEnc.Encode(frame)
+			if err != nil {
+				return fmt.Errorf("ims: encode AMR-WB: %w", err)
 			}
+			if len(encoded) > 0 {
+				packet := make([]byte, 12+len(encoded))
+				packet[0] = 0x80
+				packet[1] = payload & 0x7f
+				if media.amrEnc.Talkspurt() {
+					packet[1] |= 0x80
+				}
+				binary.BigEndian.PutUint16(packet[2:4], media.sequence)
+				binary.BigEndian.PutUint32(packet[4:8], media.timestamp)
+				binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
+				copy(packet[12:], encoded)
+				if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
+					return fmt.Errorf("ims: send RTP: %w", err)
+				}
+				media.sequence++
+			}
+		} else {
+			packet := make([]byte, 12+frameSamples)
+			packet[0], packet[1] = 0x80, payload&0x7f
+			binary.BigEndian.PutUint16(packet[2:4], media.sequence)
+			binary.BigEndian.PutUint32(packet[4:8], media.timestamp)
+			binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
+			for index, sample := range frame {
+				if codec == "PCMA" {
+					packet[12+index] = linearToALaw(sample)
+				} else {
+					packet[12+index] = linearToMuLaw(sample)
+				}
+			}
+			if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
+				return fmt.Errorf("ims: send RTP: %w", err)
+			}
+			media.sequence++
 		}
-		if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
-			return fmt.Errorf("ims: send RTP: %w", err)
-		}
-		media.pending = media.pending[rtpPacketSamples:]
-		media.sequence++
-		media.timestamp += rtpPacketSamples
+		media.pending = media.pending[frameSamples:]
+		media.timestamp += uint32(frameSamples)
 		media.lastWrite = time.Now()
 	}
 	return nil
@@ -373,6 +632,7 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 		remote = &copyAddr
 	}
 	dtmfPT := media.dtmfPayloadType
+	dtmfRate := media.dtmfClockRate
 	media.mu.RUnlock()
 	if remote == nil {
 		return errors.New("ims: RTP media is not negotiated")
@@ -380,6 +640,10 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 	if dtmfPT == 0 {
 		dtmfPT = 100
 	}
+	if dtmfRate <= 0 {
+		dtmfRate = rtpClockRate
+	}
+	stepUnit := uint16(dtmfRate / 50) // 20 ms in clock units (160 @ 8kHz, 320 @ 16kHz)
 
 	media.writeMu.Lock()
 	defer media.writeMu.Unlock()
@@ -390,12 +654,12 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 		end      bool
 		duration uint16
 	}{
-		{marker: true, end: false, duration: 160},
-		{marker: false, end: false, duration: 320},
-		{marker: false, end: false, duration: 480},
-		{marker: false, end: true, duration: 640},
-		{marker: false, end: true, duration: 640},
-		{marker: false, end: true, duration: 640},
+		{marker: true, end: false, duration: stepUnit},
+		{marker: false, end: false, duration: 2 * stepUnit},
+		{marker: false, end: false, duration: 3 * stepUnit},
+		{marker: false, end: true, duration: 4 * stepUnit},
+		{marker: false, end: true, duration: 4 * stepUnit},
+		{marker: false, end: true, duration: 4 * stepUnit},
 	}
 	for _, step := range steps {
 		packet := make([]byte, 16)
@@ -418,7 +682,7 @@ func (media *rtpMedia) SendDTMF(digit rune) error {
 		}
 		media.sequence++
 	}
-	media.timestamp += 640
+	media.timestamp += uint32(4 * stepUnit)
 	return nil
 }
 
@@ -448,12 +712,37 @@ func (media *rtpMedia) receive() {
 		if header >= count {
 			continue
 		}
-		samples := make([]int16, count-header)
-		for index, encoded := range packet[header:count] {
-			if codec == "PCMA" {
-				samples[index] = aLawToLinear(encoded)
-			} else {
-				samples[index] = muLawToLinear(encoded)
+		var samples []int16
+		if codec == "AMR-WB" {
+			media.decMu.Lock()
+			var decErr error
+			cmr := amrwb.NoModeRequest
+			if media.amrDec != nil {
+				samples, decErr = media.amrDec.Decode(packet[header:count])
+				if decErr == nil {
+					cmr = media.amrDec.ModeRequest()
+				}
+			}
+			media.decMu.Unlock()
+			if decErr != nil || len(samples) == 0 {
+				continue
+			}
+			if cmr != amrwb.NoModeRequest {
+				media.writeMu.Lock()
+				if media.amrEnc != nil && cmr != media.amrLastCMR {
+					media.amrEnc.SetMode(cmr)
+					media.amrLastCMR = cmr
+				}
+				media.writeMu.Unlock()
+			}
+		} else {
+			samples = make([]int16, count-header)
+			for index, encoded := range packet[header:count] {
+				if codec == "PCMA" {
+					samples[index] = aLawToLinear(encoded)
+				} else {
+					samples[index] = muLawToLinear(encoded)
+				}
 			}
 		}
 		select {

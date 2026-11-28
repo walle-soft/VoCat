@@ -2,8 +2,8 @@ package ims
 
 import (
 	"context"
-	"math"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -21,11 +21,20 @@ func TestRTPMediaCarriesPCMOverPCMA(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer right.Close()
-	if err := left.configureRemote(right.offerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
+	rightG711Offer := right.buildSDP(net.IPv4(127, 0, 0, 1), "8 0 100", []string{
+		"a=rtpmap:8 PCMA/8000",
+		"a=rtpmap:0 PCMU/8000",
+		"a=rtpmap:100 telephone-event/8000",
+		"a=fmtp:100 0-15",
+	})
+	if err := left.configureRemote(rightG711Offer); err != nil {
 		t.Fatal(err)
 	}
 	if err := right.configureRemote(left.answerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
 		t.Fatal(err)
+	}
+	if left.Codec() != "PCMA" || left.SampleRate() != 8000 {
+		t.Fatalf("unexpected codec/rate: %s/%d", left.Codec(), left.SampleRate())
 	}
 	want := make([]int16, rtpPacketSamples)
 	for index := range want {
@@ -50,14 +59,71 @@ func TestRTPMediaCarriesPCMOverPCMA(t *testing.T) {
 	}
 }
 
+func TestRTPMediaPrefersAMRWBAndCarriesWidebandPCM(t *testing.T) {
+	left, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer left.Close()
+	right, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer right.Close()
+
+	if err := left.configureRemote(right.offerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
+		t.Fatalf("left configureRemote: %v", err)
+	}
+	if err := right.configureRemote(left.answerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
+		t.Fatalf("right configureRemote: %v", err)
+	}
+	if left.Codec() != "AMR-WB" || left.SampleRate() != 16000 {
+		t.Fatalf("left codec/rate = %s/%d, want AMR-WB/16000", left.Codec(), left.SampleRate())
+	}
+	if right.Codec() != "AMR-WB" || right.SampleRate() != 16000 {
+		t.Fatalf("right codec/rate = %s/%d, want AMR-WB/16000", right.Codec(), right.SampleRate())
+	}
+
+	// Send 3 frames of 1 kHz sine wave at 16 kHz so the CELP encoder warms up.
+	frame := make([]int16, 320)
+	for i := range frame {
+		frame[i] = int16(10000 * math.Sin(2*math.Pi*1000*float64(i)/16000))
+	}
+	for range 3 {
+		if err := left.WritePCM(frame); err != nil {
+			t.Fatalf("WritePCM: %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var last []int16
+	for range 3 {
+		got, err := right.ReadPCM(ctx)
+		if err != nil {
+			t.Fatalf("ReadPCM: %v", err)
+		}
+		if len(got) != 320 {
+			t.Fatalf("received %d samples, want 320", len(got))
+		}
+		last = got
+	}
+	var energy float64
+	for _, s := range last {
+		energy += float64(s) * float64(s)
+	}
+	rms := math.Sqrt(energy / float64(len(last)))
+	if rms < 2000 {
+		t.Fatalf("decoded AMR-WB signal RMS %.1f is unexpectedly low", rms)
+	}
+}
+
 func TestParseAudioSDPRejectsMissingEndpoint(t *testing.T) {
-	if _, _, _, _, err := parseAudioSDP([]byte("v=0\r\nm=audio 0 RTP/AVP 8\r\n")); err == nil {
+	if _, _, _, _, _, err := parseAudioSDP([]byte("v=0\r\nm=audio 0 RTP/AVP 8\r\n")); err == nil {
 		t.Fatal("expected unusable SDP error")
 	}
 }
 
-
-func TestRTPMediaPrefersG711AndSendsRFC4733DTMF(t *testing.T) {
+func TestRTPMediaFallsBackToG711AndSendsRFC4733DTMF(t *testing.T) {
 	local, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
 	if err != nil {
 		t.Fatalf("newRTPMedia: %v", err)
@@ -72,8 +138,7 @@ func TestRTPMediaPrefersG711AndSendsRFC4733DTMF(t *testing.T) {
 
 	remoteSDP := fmt.Sprintf(
 		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"+
-			"m=audio %d RTP/AVP 104 0 101\r\n"+
-			"a=rtpmap:104 AMR-WB/16000\r\n"+
+			"m=audio %d RTP/AVP 0 101\r\n"+
 			"a=rtpmap:0 PCMU/8000\r\n"+
 			"a=rtpmap:101 telephone-event/8000\r\n",
 		peer.LocalAddr().(*net.UDPAddr).Port,
@@ -81,8 +146,8 @@ func TestRTPMediaPrefersG711AndSendsRFC4733DTMF(t *testing.T) {
 	if err := local.configureRemote([]byte(remoteSDP)); err != nil {
 		t.Fatalf("configureRemote: %v", err)
 	}
-	if local.Codec() != "PCMU" {
-		t.Fatalf("Codec() = %q, want PCMU", local.Codec())
+	if local.Codec() != "PCMU" || local.SampleRate() != 8000 {
+		t.Fatalf("Codec/Rate = %q/%d, want PCMU/8000", local.Codec(), local.SampleRate())
 	}
 	answer := string(local.answerSDP(net.IPv4(127, 0, 0, 1)))
 	if !strings.Contains(answer, "a=rtpmap:101 telephone-event/8000") {
@@ -99,5 +164,55 @@ func TestRTPMediaPrefersG711AndSendsRFC4733DTMF(t *testing.T) {
 	}
 	if n != 16 || buf[1] != (0x80|101) || buf[12] != 11 {
 		t.Fatalf("unexpected first DTMF packet: len=%d pt=0x%x event=%d", n, buf[1], buf[12])
+	}
+}
+
+func TestRTPMediaAMRWBBandwidthEfficientAnd16kDTMF(t *testing.T) {
+	local, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatalf("newRTPMedia: %v", err)
+	}
+	defer local.Close()
+
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer peer.Close()
+
+	remoteSDP := fmt.Sprintf(
+		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"+
+			"m=audio %d RTP/AVP 105 0 101\r\n"+
+			"a=rtpmap:105 AMR-WB/16000\r\n"+
+			"a=fmtp:105 octet-aligned=0;mode-set=0,1,2\r\n"+
+			"a=rtpmap:0 PCMU/8000\r\n"+
+			"a=rtpmap:101 telephone-event/16000\r\n",
+		peer.LocalAddr().(*net.UDPAddr).Port,
+	)
+	if err := local.configureRemote([]byte(remoteSDP)); err != nil {
+		t.Fatalf("configureRemote: %v", err)
+	}
+	if local.Codec() != "AMR-WB" || local.SampleRate() != 16000 {
+		t.Fatalf("Codec/Rate = %q/%d, want AMR-WB/16000", local.Codec(), local.SampleRate())
+	}
+	answer := string(local.answerSDP(net.IPv4(127, 0, 0, 1)))
+	if !strings.Contains(answer, "a=fmtp:105 octet-aligned=0;mode-set=0,1,2") {
+		t.Fatalf("answerSDP missing fmtp: %s", answer)
+	}
+	if !strings.Contains(answer, "a=rtpmap:101 telephone-event/16000") {
+		t.Fatalf("answerSDP missing 16kHz telephone-event: %s", answer)
+	}
+	if err := local.SendDTMF('5'); err != nil {
+		t.Fatalf("SendDTMF: %v", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := peer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDP: %v", err)
+	}
+	// First 16 kHz DTMF packet should have duration 320 (0x0140).
+	if n != 16 || buf[1] != (0x80|101) || buf[12] != 5 || buf[14] != 0x01 || buf[15] != 0x40 {
+		t.Fatalf("unexpected 16kHz DTMF packet: len=%d pt=0x%x event=%d dur=0x%02x%02x", n, buf[1], buf[12], buf[14], buf[15])
 	}
 }

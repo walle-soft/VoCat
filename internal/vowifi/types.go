@@ -477,6 +477,12 @@ type CallMedia interface {
 	WritePCM([]int16) error
 }
 
+// CallMediaSampleRate is optionally implemented by CallMedia providers that
+// negotiate wideband codecs (such as 16 kHz AMR-WB) instead of 8 kHz G.711.
+type CallMediaSampleRate interface {
+	SampleRate() int
+}
+
 // CallMediaController is optional so signalling-only IMS implementations stay
 // compatible. Media is only exposed for a specific active call.
 type CallMediaController interface {

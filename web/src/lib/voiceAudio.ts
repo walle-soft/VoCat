@@ -258,18 +258,19 @@ export class VoiceAudioBridge {
       void this.ctx.resume().then(() => this.emitStats()).catch(() => {});
     }
 
-    // Load AudioWorklet module for both smooth ring-buffer playback and mic capture.
+    // Load AudioWorklet from same-origin static asset so strict CSP (script-src 'self') allows it.
+    let workletLoaded = false;
     if (this.ctx.audioWorklet) {
       try {
-        const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-        this.workletUrl = URL.createObjectURL(blob);
-        await this.ctx.audioWorklet.addModule(this.workletUrl);
+        await this.ctx.audioWorklet.addModule("/voice-worklet.js");
+        workletLoaded = true;
         if (!this.closed && this.ctx) {
           this.playbackNode = new AudioWorkletNode(this.ctx, "vocat-pcm-playback");
           this.playbackNode.connect(this.ctx.destination);
         }
-      } catch {
-        // Fallback to BufferSource playback if AudioWorklet is unavailable.
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "AudioWorklet 加载失败";
+        micWarning = `仅收听模式（${reason}）`;
       }
     }
 
@@ -284,7 +285,7 @@ export class VoiceAudioBridge {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
-    if (this.stream && this.workletUrl && this.ctx) {
+    if (this.stream && workletLoaded && this.ctx) {
       try {
         this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
         this.captureNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");

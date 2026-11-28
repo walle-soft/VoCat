@@ -10,6 +10,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._ratio = sampleRate / 8000;
+    this._acc = 0;
+    this._count = 0;
     this._phase = 0;
     this._out = new Int16Array(160);
     this._outIndex = 0;
@@ -19,26 +21,129 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     const input = inputs[0];
     if (!input || !input[0]) return true;
     const channel = input[0];
-    let i = this._phase;
-    while (i < channel.length) {
-      const idx = Math.floor(i);
-      const frac = i - idx;
-      const s0 = channel[idx] || 0;
-      const s1 = idx + 1 < channel.length ? channel[idx + 1] : s0;
-      const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-      this._out[this._outIndex++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-      if (this._outIndex >= this._out.length) {
-        const copy = new Int16Array(this._out);
-        this.port.postMessage(copy.buffer, [copy.buffer]);
-        this._outIndex = 0;
+    // Box-filter averaging across each 8kHz sample window reduces aliasing.
+    for (let i = 0; i < channel.length; i++) {
+      this._acc += channel[i];
+      this._count++;
+      this._phase += 1;
+      if (this._phase >= this._ratio) {
+        this._phase -= this._ratio;
+        const avg = Math.max(-1, Math.min(1, this._acc / this._count));
+        this._acc = 0;
+        this._count = 0;
+        this._out[this._outIndex++] = avg < 0 ? avg * 0x8000 : avg * 0x7fff;
+        if (this._outIndex >= this._out.length) {
+          const copy = new Int16Array(this._out);
+          this.port.postMessage(copy.buffer, [copy.buffer]);
+          this._outIndex = 0;
+        }
       }
-      i += this._ratio;
     }
-    this._phase = i - channel.length;
     return true;
   }
 }
+
+class PcmPlaybackProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._cap = 8000; // 1 second ring buffer at 8 kHz
+    this._ring = new Float32Array(this._cap);
+    this._readPos = 0;
+    this._writePos = 0;
+    this._available = 0;
+    this._primed = false;
+    this._frac = 0;
+    this._step = 8000 / sampleRate;
+    this._curSample = 0;
+    this._nextSample = 0;
+    this._hasSample = false;
+
+    this.port.onmessage = (event) => {
+      const buf = event.data;
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
+      const view = new DataView(buf);
+      const n = Math.floor(buf.byteLength / 2);
+      // Keep latency bounded (<260ms): drop oldest samples if queue grows too large.
+      const maxBuffered = 2080;
+      if (this._available + n > maxBuffered) {
+        const drop = this._available + n - 800;
+        if (drop > 0 && drop <= this._available) {
+          this._readPos = (this._readPos + drop) % this._cap;
+          this._available -= drop;
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        if (this._available >= this._cap) {
+          this._readPos = (this._readPos + 1) % this._cap;
+          this._available--;
+        }
+        this._ring[this._writePos] = view.getInt16(i * 2, true) / 32768;
+        this._writePos = (this._writePos + 1) % this._cap;
+        this._available++;
+      }
+      if (!this._primed && this._available >= 480) {
+        // 60ms jitter pre-buffer before starting continuous output.
+        this._primed = true;
+      }
+    };
+  }
+
+  _popSample() {
+    if (this._available <= 0) return null;
+    const s = this._ring[this._readPos];
+    this._readPos = (this._readPos + 1) % this._cap;
+    this._available--;
+    return s;
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || !out[0]) return true;
+    const channel = out[0];
+
+    if (!this._primed) {
+      channel.fill(0);
+      return true;
+    }
+
+    if (!this._hasSample) {
+      const first = this._popSample();
+      if (first === null) {
+        this._primed = false;
+        channel.fill(0);
+        return true;
+      }
+      this._curSample = first;
+      this._nextSample = this._popSample() ?? first;
+      this._hasSample = true;
+    }
+
+    for (let i = 0; i < channel.length; i++) {
+      channel[i] = this._curSample + (this._nextSample - this._curSample) * this._frac;
+      this._frac += this._step;
+      while (this._frac >= 1) {
+        this._frac -= 1;
+        this._curSample = this._nextSample;
+        const next = this._popSample();
+        if (next === null) {
+          // Smoothly decay on brief underrun instead of hard-stepping to 0 (no clicks).
+          this._nextSample = this._curSample * 0.85;
+          if (Math.abs(this._nextSample) < 0.0001) {
+            this._nextSample = 0;
+            this._primed = false;
+            this._hasSample = false;
+          }
+          break;
+        }
+        this._nextSample = next;
+      }
+    }
+    return true;
+  }
+}
+
 registerProcessor("vocat-pcm-capture", PcmCaptureProcessor);
+registerProcessor("vocat-pcm-playback", PcmPlaybackProcessor);
 `;
 
 export function createUnlockedAudioContext(): AudioContext | null {
@@ -61,7 +166,8 @@ export class VoiceAudioBridge {
   private ctx: AudioContext | null = null;
   private ownsCtx = false;
   private stream: MediaStream | null = null;
-  private workletNode: AudioWorkletNode | null = null;
+  private captureNode: AudioWorkletNode | null = null;
+  private playbackNode: AudioWorkletNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletUrl: string | null = null;
   private nextPlayTime = 0;
@@ -148,10 +254,28 @@ export class VoiceAudioBridge {
       this.ctx = new AudioCtx();
       this.ownsCtx = true;
     }
-    // Never await resume() here: outside a user gesture Chrome/Safari may keep
-    // resume() pending forever, which would block WebSocket creation!
     if (this.ctx.state === "suspended") {
       void this.ctx.resume().then(() => this.emitStats()).catch(() => {});
+    }
+
+    // Load AudioWorklet module for both smooth ring-buffer playback and mic capture.
+    if (this.ctx.audioWorklet) {
+      try {
+        const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
+        this.workletUrl = URL.createObjectURL(blob);
+        await this.ctx.audioWorklet.addModule(this.workletUrl);
+        if (!this.closed && this.ctx) {
+          this.playbackNode = new AudioWorkletNode(this.ctx, "vocat-pcm-playback");
+          this.playbackNode.connect(this.ctx.destination);
+        }
+      } catch {
+        // Fallback to BufferSource playback if AudioWorklet is unavailable.
+      }
+    }
+
+    if (this.closed) {
+      this.close();
+      return;
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -160,23 +284,18 @@ export class VoiceAudioBridge {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
-    if (this.stream && this.ctx.audioWorklet) {
+    if (this.stream && this.workletUrl && this.ctx) {
       try {
-        const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-        this.workletUrl = URL.createObjectURL(blob);
-        await this.ctx.audioWorklet.addModule(this.workletUrl);
-        if (!this.closed && this.ctx && this.stream) {
-          this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
-          this.workletNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
-          this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-            if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-              return;
-            }
-            this.ws.send(event.data);
-            this.txFrames++;
-          };
-          this.sourceNode.connect(this.workletNode);
-        }
+        this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
+        this.captureNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
+        this.captureNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+          if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          this.ws.send(event.data);
+          this.txFrames++;
+        };
+        this.sourceNode.connect(this.captureNode);
       } catch (err) {
         const reason = err instanceof Error ? err.message : "AudioWorklet 初始化失败";
         micWarning = `仅收听模式（${reason}）`;
@@ -216,6 +335,11 @@ export class VoiceAudioBridge {
     if (this.ctx.state === "suspended") {
       void this.ctx.resume().catch(() => {});
     }
+    if (this.playbackNode) {
+      this.playbackNode.port.postMessage(buffer, [buffer]);
+      return;
+    }
+    // Fallback if AudioWorklet is not supported.
     const view = new DataView(buffer);
     const sampleCount = Math.floor(buffer.byteLength / 2);
     const audioBuffer = this.ctx.createBuffer(1, sampleCount, 8000);
@@ -229,7 +353,7 @@ export class VoiceAudioBridge {
 
     const now = this.ctx.currentTime;
     if (this.nextPlayTime < now || this.nextPlayTime > now + 0.35) {
-      this.nextPlayTime = now + 0.04;
+      this.nextPlayTime = now + 0.06;
     }
     source.start(this.nextPlayTime);
     this.nextPlayTime += audioBuffer.duration;
@@ -241,10 +365,14 @@ export class VoiceAudioBridge {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
     }
-    if (this.workletNode) {
-      this.workletNode.port.onmessage = null;
-      this.workletNode.disconnect();
-      this.workletNode = null;
+    if (this.captureNode) {
+      this.captureNode.port.onmessage = null;
+      this.captureNode.disconnect();
+      this.captureNode = null;
+    }
+    if (this.playbackNode) {
+      this.playbackNode.disconnect();
+      this.playbackNode = null;
     }
     if (this.sourceNode) {
       this.sourceNode.disconnect();

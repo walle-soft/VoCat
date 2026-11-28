@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,8 @@ type sdpCodecInfo struct {
 
 type rtpMedia struct {
 	conn *net.UDPConn
+
+	allowAMRWB      bool
 
 	mu              sync.RWMutex
 	remote          *net.UDPAddr
@@ -70,6 +73,7 @@ func newRTPMedia(local net.IP) (*rtpMedia, error) {
 	}
 	media := &rtpMedia{
 		conn:          connection,
+		allowAMRWB:    amrwbEnabled(),
 		sampleRate:    rtpClockRate,
 		packetSamples: rtpPacketSamples,
 		dtmfClockRate: rtpClockRate,
@@ -149,7 +153,24 @@ func (media *rtpMedia) ensureKeepalive() {
 	})
 }
 
+func amrwbEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("VOCAT_VOWIFI_AMRWB"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (media *rtpMedia) offerSDP(local net.IP) []byte {
+	if !media.allowAMRWB {
+		return media.buildSDP(local, "8 0 100", []string{
+			"a=rtpmap:8 PCMA/8000",
+			"a=rtpmap:0 PCMU/8000",
+			"a=rtpmap:100 telephone-event/8000",
+			"a=fmtp:100 0-15",
+		})
+	}
 	return media.buildSDP(local, "104 105 8 0 101 100", []string{
 		"a=rtpmap:104 AMR-WB/16000",
 		"a=fmtp:104 octet-aligned=1;mode-change-capability=2;max-red=220",
@@ -379,8 +400,7 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 	var dtmfPT byte
 	dtmfClockRate := rtpClockRate
 
-	switch {
-	case amrwbFound:
+	selectAMRWB := func() {
 		codec = "AMR-WB"
 		payload = amrwbPT
 		fmtp = strings.TrimSpace(fmtps[int(amrwbPT)])
@@ -393,7 +413,8 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 			dtmfPT = dtmf8kPT
 			dtmfClockRate = 8000
 		}
-	case g711Codec != "":
+	}
+	selectG711 := func() {
 		codec = g711Codec
 		payload = g711PT
 		if dtmf8kPT > 0 {
@@ -403,6 +424,15 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 			dtmfPT = dtmf16kPT
 			dtmfClockRate = 16000
 		}
+	}
+
+	switch {
+	case media.allowAMRWB && amrwbFound:
+		selectAMRWB()
+	case g711Codec != "":
+		selectG711()
+	case amrwbFound:
+		selectAMRWB()
 	case fallbackCodec != "":
 		codec = fallbackCodec
 		payload = fallbackPayload

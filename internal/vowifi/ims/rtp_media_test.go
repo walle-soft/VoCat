@@ -21,13 +21,11 @@ func TestRTPMediaCarriesPCMOverPCMA(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer right.Close()
-	rightG711Offer := right.buildSDP(net.IPv4(127, 0, 0, 1), "8 0 100", []string{
-		"a=rtpmap:8 PCMA/8000",
-		"a=rtpmap:0 PCMU/8000",
-		"a=rtpmap:100 telephone-event/8000",
-		"a=fmtp:100 0-15",
-	})
-	if err := left.configureRemote(rightG711Offer); err != nil {
+	defaultOffer := right.offerSDP(net.IPv4(127, 0, 0, 1))
+	if strings.Contains(string(defaultOffer), "AMR-WB") {
+		t.Fatalf("default offerSDP should not advertise AMR-WB: %s", string(defaultOffer))
+	}
+	if err := left.configureRemote(defaultOffer); err != nil {
 		t.Fatal(err)
 	}
 	if err := right.configureRemote(left.answerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
@@ -60,6 +58,7 @@ func TestRTPMediaCarriesPCMOverPCMA(t *testing.T) {
 }
 
 func TestRTPMediaPrefersAMRWBAndCarriesWidebandPCM(t *testing.T) {
+	t.Setenv("VOCAT_VOWIFI_AMRWB", "1")
 	left, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +137,8 @@ func TestRTPMediaFallsBackToG711AndSendsRFC4733DTMF(t *testing.T) {
 
 	remoteSDP := fmt.Sprintf(
 		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"+
-			"m=audio %d RTP/AVP 0 101\r\n"+
+			"m=audio %d RTP/AVP 104 0 101\r\n"+
+			"a=rtpmap:104 AMR-WB/16000\r\n"+
 			"a=rtpmap:0 PCMU/8000\r\n"+
 			"a=rtpmap:101 telephone-event/8000\r\n",
 		peer.LocalAddr().(*net.UDPAddr).Port,
@@ -168,6 +168,7 @@ func TestRTPMediaFallsBackToG711AndSendsRFC4733DTMF(t *testing.T) {
 }
 
 func TestRTPMediaAMRWBBandwidthEfficientAnd16kDTMF(t *testing.T) {
+	t.Setenv("VOCAT_VOWIFI_AMRWB", "1")
 	local, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
 	if err != nil {
 		t.Fatalf("newRTPMedia: %v", err)

@@ -169,6 +169,9 @@ export class VoiceAudioBridge {
   private captureNode: AudioWorkletNode | null = null;
   private playbackNode: AudioWorkletNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private playbackFilter: BiquadFilterNode | null = null;
+  private playbackGain: GainNode | null = null;
+  private captureFilter: BiquadFilterNode | null = null;
   private workletUrl: string | null = null;
   private nextPlayTime = 0;
   private muted = false;
@@ -266,7 +269,15 @@ export class VoiceAudioBridge {
         workletLoaded = true;
         if (!this.closed && this.ctx) {
           this.playbackNode = new AudioWorkletNode(this.ctx, "vocat-pcm-playback");
-          this.playbackNode.connect(this.ctx.destination);
+          this.playbackFilter = this.ctx.createBiquadFilter();
+          this.playbackFilter.type = "lowpass";
+          this.playbackFilter.frequency.value = 3400;
+          this.playbackFilter.Q.value = 0.707;
+          this.playbackGain = this.ctx.createGain();
+          this.playbackGain.gain.value = 0.85;
+          this.playbackNode.connect(this.playbackFilter);
+          this.playbackFilter.connect(this.playbackGain);
+          this.playbackGain.connect(this.ctx.destination);
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : "AudioWorklet 加载失败";
@@ -296,7 +307,12 @@ export class VoiceAudioBridge {
           this.ws.send(event.data);
           this.txFrames++;
         };
-        this.sourceNode.connect(this.captureNode);
+        this.captureFilter = this.ctx.createBiquadFilter();
+        this.captureFilter.type = "lowpass";
+        this.captureFilter.frequency.value = 3400;
+        this.captureFilter.Q.value = 0.707;
+        this.sourceNode.connect(this.captureFilter);
+        this.captureFilter.connect(this.captureNode);
       } catch (err) {
         const reason = err instanceof Error ? err.message : "AudioWorklet 初始化失败";
         micWarning = `仅收听模式（${reason}）`;
@@ -374,6 +390,18 @@ export class VoiceAudioBridge {
     if (this.playbackNode) {
       this.playbackNode.disconnect();
       this.playbackNode = null;
+    }
+    if (this.playbackFilter) {
+      this.playbackFilter.disconnect();
+      this.playbackFilter = null;
+    }
+    if (this.playbackGain) {
+      this.playbackGain.disconnect();
+      this.playbackGain = null;
+    }
+    if (this.captureFilter) {
+      this.captureFilter.disconnect();
+      this.captureFilter = null;
     }
     if (this.sourceNode) {
       this.sourceNode.disconnect();

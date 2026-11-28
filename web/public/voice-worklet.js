@@ -54,9 +54,9 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
       if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
       const view = new DataView(buf);
       const n = Math.floor(buf.byteLength / 2);
-      const maxBuffered = 2080;
+      const maxBuffered = 2800;
       if (this._available + n > maxBuffered) {
-        const drop = this._available + n - 800;
+        const drop = this._available + n - 1000;
         if (drop > 0 && drop <= this._available) {
           this._readPos = (this._readPos + drop) % this._cap;
           this._available -= drop;
@@ -71,7 +71,7 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
         this._writePos = (this._writePos + 1) % this._cap;
         this._available++;
       }
-      if (!this._primed && this._available >= 480) {
+      if (!this._primed && this._available >= 800) {
         this._primed = true;
       }
     };

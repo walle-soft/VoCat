@@ -10,7 +10,7 @@ import { api, ApiError } from "../../api";
 import { Button, Input } from "../ui";
 import { message } from "../ui/message";
 import { useI18n } from "../../lib/i18n";
-import { VoiceAudioBridge, type VoiceAudioState } from "../../lib/voiceAudio";
+import { createUnlockedAudioContext, VoiceAudioBridge, type VoiceAudioState } from "../../lib/voiceAudio";
 
 interface VoWiFiCallItem {
   id: string;
@@ -85,11 +85,21 @@ export function DeviceVoiceTab({
   const [muted, setMuted] = useState(false);
   const [audioState, setAudioState] = useState<VoiceAudioState>("idle");
   const [audioError, setAudioError] = useState("");
+  const [audioStats, setAudioStats] = useState({ rxFrames: 0, txFrames: 0, audioSuspended: false });
   const [dtmfSent, setDtmfSent] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const bridgeRef = useRef<VoiceAudioBridge | null>(null);
+  const sharedAudioCtxRef = useRef<AudioContext | null>(null);
   const connectedCallIdRef = useRef<string>("");
+
+  const ensureAudioUnlocked = useCallback(() => {
+    if (!sharedAudioCtxRef.current || sharedAudioCtxRef.current.state === "closed") {
+      sharedAudioCtxRef.current = createUnlockedAudioContext();
+    } else if (sharedAudioCtxRef.current.state === "suspended") {
+      void sharedAudioCtxRef.current.resume().catch(() => {});
+    }
+  }, []);
 
   const stopAudio = useCallback(() => {
     connectedCallIdRef.current = "";
@@ -110,12 +120,15 @@ export function DeviceVoiceTab({
           setAudioState(state);
           setAudioError(detail || "");
         },
+        onStats: (stats) => {
+          setAudioStats(stats);
+        },
       });
       bridge.setMuted(muted);
       bridgeRef.current = bridge;
       connectedCallIdRef.current = callId;
       try {
-        await bridge.start(deviceId, callId);
+        await bridge.start(deviceId, callId, sharedAudioCtxRef.current);
       } catch {
         // Error state already surfaced via onStateChange.
       }
@@ -195,13 +208,9 @@ export function DeviceVoiceTab({
     [liveCalls],
   );
 
-  // Auto-start browser audio bridge when a VoWiFi call has early_media or active audio ready.
+  // Auto-start browser audio bridge as soon as media_ready is true (stays connected across 183 -> 180 -> 200).
   useEffect(() => {
-    if (
-      activeCall &&
-      (activeCall.state === "active" || activeCall.state === "early_media") &&
-      activeCall.media_ready
-    ) {
+    if (activeCall && activeCall.media_ready) {
       if (connectedCallIdRef.current !== activeCall.id) {
         void connectAudio(activeCall.id);
       }
@@ -231,6 +240,7 @@ export function DeviceVoiceTab({
   };
 
   const handleDial = async () => {
+    ensureAudioUnlocked();
     const target = dialNumber.trim();
     if (!target) {
       message.warning(t("请输入要拨打的号码"));
@@ -251,6 +261,7 @@ export function DeviceVoiceTab({
   };
 
   const handleAnswer = async (callId: string) => {
+    ensureAudioUnlocked();
     setBusyAction("answer");
     try {
       await api(`/devices/${encodeURIComponent(deviceId)}/calls/answer`, {
@@ -388,9 +399,7 @@ export function DeviceVoiceTab({
                 <span className="inline-flex items-center gap-1">
                   <Speaker2Regular className="h-3.5 w-3.5" />
                   {audioState === "connected"
-                    ? audioError
-                      ? `${t("浏览器语音已连接")} · ${audioError}`
-                      : t("浏览器实时语音已连接（8kHz PCM）")
+                    ? `${audioError ? `${t("浏览器语音已连接")} · ${audioError}` : t("浏览器实时语音已连接（8kHz PCM）")} (RX:${audioStats.rxFrames} / TX:${audioStats.txFrames})`
                     : audioState === "connecting"
                       ? t("正在建立浏览器语音通道...")
                       : audioState === "error"
@@ -413,8 +422,18 @@ export function DeviceVoiceTab({
                   {muted ? t("取消静音") : t("静音")}
                 </Button>
               ) : null}
-              {activeCall.state === "active" && activeCall.media_ready && audioState !== "connected" ? (
-                <Button onClick={() => void connectAudio(activeCall.id)}>
+              {audioStats.audioSuspended ? (
+                <Button variant="primary" onClick={() => void bridgeRef.current?.unlockAudio()}>
+                  {t("点击开启声音")}
+                </Button>
+              ) : null}
+              {activeCall.media_ready && audioState !== "connected" ? (
+                <Button
+                  onClick={() => {
+                    ensureAudioUnlocked();
+                    void connectAudio(activeCall.id);
+                  }}
+                >
                   {t("重连语音")}
                 </Button>
               ) : null}

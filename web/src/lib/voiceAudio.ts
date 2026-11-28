@@ -2,6 +2,7 @@ export type VoiceAudioState = "idle" | "connecting" | "connected" | "error";
 
 export interface VoiceAudioCallbacks {
   onStateChange?: (state: VoiceAudioState, detail?: string) => void;
+  onStats?: (stats: { rxFrames: number; txFrames: number; audioSuspended: boolean }) => void;
 }
 
 const WORKLET_SOURCE = `
@@ -40,9 +41,25 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor("vocat-pcm-capture", PcmCaptureProcessor);
 `;
 
+export function createUnlockedAudioContext(): AudioContext | null {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
 export class VoiceAudioBridge {
   private ws: WebSocket | null = null;
   private ctx: AudioContext | null = null;
+  private ownsCtx = false;
   private stream: MediaStream | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
@@ -50,6 +67,9 @@ export class VoiceAudioBridge {
   private nextPlayTime = 0;
   private muted = false;
   private closed = false;
+  private rxFrames = 0;
+  private txFrames = 0;
+  private statsTimer: number | null = null;
   private readonly callbacks: VoiceAudioCallbacks;
 
   constructor(callbacks: VoiceAudioCallbacks = {}) {
@@ -60,8 +80,31 @@ export class VoiceAudioBridge {
     this.muted = muted;
   }
 
-  async start(deviceId: string, callId: string): Promise<void> {
+  async unlockAudio(): Promise<boolean> {
+    if (!this.ctx) return false;
+    try {
+      if (this.ctx.state === "suspended") {
+        await this.ctx.resume();
+      }
+      this.emitStats();
+      return this.ctx.state === "running";
+    } catch {
+      return false;
+    }
+  }
+
+  private emitStats() {
+    this.callbacks.onStats?.({
+      rxFrames: this.rxFrames,
+      txFrames: this.txFrames,
+      audioSuspended: this.ctx ? this.ctx.state !== "running" : false,
+    });
+  }
+
+  async start(deviceId: string, callId: string, existingCtx?: AudioContext | null): Promise<void> {
     this.closed = false;
+    this.rxFrames = 0;
+    this.txFrames = 0;
     this.callbacks.onStateChange?.("connecting");
 
     let micWarning = "";
@@ -95,21 +138,20 @@ export class VoiceAudioBridge {
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.ctx = new AudioCtx();
+    if (existingCtx && existingCtx.state !== "closed") {
+      this.ctx = existingCtx;
+      this.ownsCtx = false;
+    } else {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx();
+      this.ownsCtx = true;
+    }
+    // Never await resume() here: outside a user gesture Chrome/Safari may keep
+    // resume() pending forever, which would block WebSocket creation!
     if (this.ctx.state === "suspended") {
-      await this.ctx.resume();
-    }
-
-    if (this.stream && this.ctx.audioWorklet) {
-      const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-      this.workletUrl = URL.createObjectURL(blob);
-      await this.ctx.audioWorklet.addModule(this.workletUrl);
-    }
-
-    if (this.closed) {
-      this.close();
-      return;
+      void this.ctx.resume().then(() => this.emitStats()).catch(() => {});
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -118,26 +160,41 @@ export class VoiceAudioBridge {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
-    if (this.stream && this.workletUrl) {
-      this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
-      this.workletNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
-      this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-        if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-          return;
+    if (this.stream && this.ctx.audioWorklet) {
+      try {
+        const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
+        this.workletUrl = URL.createObjectURL(blob);
+        await this.ctx.audioWorklet.addModule(this.workletUrl);
+        if (!this.closed && this.ctx && this.stream) {
+          this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
+          this.workletNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
+          this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+            if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+              return;
+            }
+            this.ws.send(event.data);
+            this.txFrames++;
+          };
+          this.sourceNode.connect(this.workletNode);
         }
-        this.ws.send(event.data);
-      };
-      this.sourceNode.connect(this.workletNode);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "AudioWorklet 初始化失败";
+        micWarning = `仅收听模式（${reason}）`;
+      }
     }
+
+    this.statsTimer = window.setInterval(() => this.emitStats(), 500);
 
     ws.onopen = () => {
       if (!this.closed) {
         this.callbacks.onStateChange?.("connected", micWarning);
+        this.emitStats();
       }
     };
 
     ws.onmessage = (event: MessageEvent) => {
       if (this.closed || !(event.data instanceof ArrayBuffer)) return;
+      this.rxFrames++;
       this.playPCM(event.data);
     };
 
@@ -156,6 +213,9 @@ export class VoiceAudioBridge {
 
   private playPCM(buffer: ArrayBuffer) {
     if (!this.ctx || buffer.byteLength < 2) return;
+    if (this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => {});
+    }
     const view = new DataView(buffer);
     const sampleCount = Math.floor(buffer.byteLength / 2);
     const audioBuffer = this.ctx.createBuffer(1, sampleCount, 8000);
@@ -177,6 +237,10 @@ export class VoiceAudioBridge {
 
   close() {
     this.closed = true;
+    if (this.statsTimer !== null) {
+      window.clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
       this.workletNode.disconnect();
@@ -202,10 +266,11 @@ export class VoiceAudioBridge {
       }
       this.ws = null;
     }
-    if (this.ctx) {
+    if (this.ctx && this.ownsCtx) {
       void this.ctx.close();
-      this.ctx = null;
     }
+    this.ctx = null;
+    this.ownsCtx = false;
     if (this.workletUrl) {
       URL.revokeObjectURL(this.workletUrl);
       this.workletUrl = null;

@@ -40,8 +40,9 @@ type imsCall struct {
 	remoteTag      string
 	routes         []string
 	terminated     bool
-	media          *rtpMedia
-	pracked        map[string]bool
+	media             *rtpMedia
+	mediaRouteCleanup func()
+	pracked           map[string]bool
 	sessionExpires int
 	sessionCancel  context.CancelFunc
 }
@@ -202,6 +203,7 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 				session.updateCallDialogFromResponse(call, response)
 				if len(response.Body) > 0 {
 					if mediaErr := call.media.configureRemote(response.Body); mediaErr == nil {
+						session.ensureCallMediaRoute(call)
 						session.setCallMediaReady(call.callID)
 						session.setCallState(call.callID, "early_media")
 					}
@@ -231,6 +233,7 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 					}()
 					return
 				}
+				session.ensureCallMediaRoute(call)
 				session.setCallMediaReady(call.callID)
 				session.setCallState(call.callID, "active")
 				session.startSessionTimer(call, response.value("Session-Expires"))
@@ -905,6 +908,49 @@ func (session *Session) setCallDiagnostic(id string, code int, reason string) {
 	session.callMu.Unlock()
 }
 
+func (session *Session) ensureCallMediaRoute(call *imsCall) {
+	if call == nil || call.media == nil {
+		return
+	}
+	remoteIP := call.media.remoteIP()
+	if remoteIP == nil {
+		return
+	}
+	if router, ok := session.request.Tunnel.(vowifi.TunnelPeerRouter); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cleanup, err := router.AllowMediaPeer(ctx, remoteIP)
+		if err != nil {
+			if session.provider != nil && session.provider.config.Logger != nil {
+				session.provider.config.Logger.Warn("IMS call media route failed",
+					"category", "call",
+					"device_id", session.request.DeviceID,
+					"media_ip", remoteIP.String(),
+					"codec", call.media.Codec(),
+					"error", err,
+				)
+			}
+		} else {
+			session.callMu.Lock()
+			prev := call.mediaRouteCleanup
+			call.mediaRouteCleanup = cleanup
+			session.callMu.Unlock()
+			if prev != nil {
+				prev()
+			}
+			if session.provider != nil && session.provider.config.Logger != nil {
+				session.provider.config.Logger.Info("IMS call media ready",
+					"category", "call",
+					"device_id", session.request.DeviceID,
+					"media_ip", remoteIP.String(),
+					"codec", call.media.Codec(),
+				)
+			}
+		}
+	}
+	call.media.ensureKeepalive()
+}
+
 func (session *Session) setCallMediaReady(id string) {
 	session.callMu.Lock()
 	if call := session.calls[id]; call != nil && call.media != nil {
@@ -973,9 +1019,12 @@ func (session *Session) SendDTMF(ctx context.Context, id, digits string) error {
 func (session *Session) finishCall(id, state string, code int, reason string) {
 	now := time.Now().UTC()
 	var media *rtpMedia
+	var routeCleanup func()
 	session.callMu.Lock()
 	if call := session.calls[id]; call != nil {
 		media = call.media
+		routeCleanup = call.mediaRouteCleanup
+		call.mediaRouteCleanup = nil
 		call.public.State = state
 		if code != 0 {
 			call.public.SIPCode = code
@@ -992,6 +1041,9 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
 	session.callMu.Unlock()
 	if media != nil {
 		_ = media.Close()
+	}
+	if routeCleanup != nil {
+		routeCleanup()
 	}
 }
 

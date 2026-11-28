@@ -28,11 +28,13 @@ type rtpMedia struct {
 	payloadType     byte
 	dtmfPayloadType byte
 
-	writeMu   sync.Mutex
-	pending   []int16
-	sequence  uint16
-	timestamp uint32
-	ssrc      uint32
+	writeMu       sync.Mutex
+	pending       []int16
+	sequence      uint16
+	timestamp     uint32
+	ssrc          uint32
+	lastWrite     time.Time
+	keepaliveOnce sync.Once
 
 	downlink chan []int16
 	closed   chan struct{}
@@ -69,6 +71,42 @@ func (media *rtpMedia) ready() bool {
 	media.mu.RLock()
 	defer media.mu.RUnlock()
 	return media.remote != nil && media.codec != ""
+}
+
+func (media *rtpMedia) remoteIP() net.IP {
+	media.mu.RLock()
+	defer media.mu.RUnlock()
+	if media.remote == nil || media.remote.IP == nil {
+		return nil
+	}
+	return append(net.IP(nil), media.remote.IP...)
+}
+
+// ensureKeepalive sends an immediate silent RTP frame to latch symmetric RTP
+// on the carrier media gateway and sends periodic comfort silence whenever no
+// browser uplink audio has been written for >450ms (e.g. muted / listen-only).
+func (media *rtpMedia) ensureKeepalive() {
+	media.keepaliveOnce.Do(func() {
+		silence := make([]int16, rtpPacketSamples)
+		_ = media.WritePCM(silence)
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-media.closed:
+					return
+				case <-ticker.C:
+					media.writeMu.Lock()
+					idle := time.Since(media.lastWrite) >= 450*time.Millisecond
+					media.writeMu.Unlock()
+					if idle {
+						_ = media.WritePCM(silence)
+					}
+				}
+			}
+		}()
+	})
 }
 
 func (media *rtpMedia) offerSDP(local net.IP) []byte {
@@ -300,6 +338,7 @@ func (media *rtpMedia) WritePCM(samples []int16) error {
 		media.pending = media.pending[rtpPacketSamples:]
 		media.sequence++
 		media.timestamp += rtpPacketSamples
+		media.lastWrite = time.Now()
 	}
 	return nil
 }

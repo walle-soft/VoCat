@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -397,6 +398,13 @@ type TunnelProvider interface {
 type TunnelSession interface {
 	Evidence() TunnelEvidence
 	Close(context.Context) error
+}
+
+// TunnelPeerRouter is an optional TunnelSession capability that installs a
+// temporary host route inside the SWu tunnel routing table for a negotiated
+// IMS RTP media endpoint (whose IP commonly differs from P-CSCF).
+type TunnelPeerRouter interface {
+	AllowMediaPeer(context.Context, net.IP) (func(), error)
 }
 
 // RuntimeFailureNotifier is an optional long-lived session capability. A

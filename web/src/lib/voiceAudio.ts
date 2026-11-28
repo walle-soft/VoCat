@@ -64,28 +64,30 @@ export class VoiceAudioBridge {
     this.closed = false;
     this.callbacks.onStateChange?.("connecting");
 
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      const msg = window.isSecureContext
-        ? "当前浏览器不支持麦克风采集"
-        : "浏览器安全策略要求通过 HTTPS 或 localhost 访问才能使用麦克风";
-      this.callbacks.onStateChange?.("error", msg);
-      throw new Error(msg);
-    }
-
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "麦克风权限获取失败";
-      this.callbacks.onStateChange?.("error", msg);
-      this.close();
-      throw err;
+    let micWarning = "";
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+      } catch {
+        try {
+          this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : "未检测到可用麦克风";
+          micWarning = `仅收听模式（${reason}）`;
+          this.stream = null;
+        }
+      }
+    } else {
+      micWarning = window.isSecureContext
+        ? "仅收听模式（当前浏览器不支持麦克风采集）"
+        : "仅收听模式（非 HTTPS/localhost 环境无法调用麦克风）";
     }
 
     if (this.closed) {
@@ -99,9 +101,11 @@ export class VoiceAudioBridge {
       await this.ctx.resume();
     }
 
-    const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-    this.workletUrl = URL.createObjectURL(blob);
-    await this.ctx.audioWorklet.addModule(this.workletUrl);
+    if (this.stream && this.ctx.audioWorklet) {
+      const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
+      this.workletUrl = URL.createObjectURL(blob);
+      await this.ctx.audioWorklet.addModule(this.workletUrl);
+    }
 
     if (this.closed) {
       this.close();
@@ -114,19 +118,21 @@ export class VoiceAudioBridge {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
-    this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
-    this.workletNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
-    this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      this.ws.send(event.data);
-    };
-    this.sourceNode.connect(this.workletNode);
+    if (this.stream && this.workletUrl) {
+      this.sourceNode = this.ctx.createMediaStreamSource(this.stream);
+      this.workletNode = new AudioWorkletNode(this.ctx, "vocat-pcm-capture");
+      this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+        if (this.closed || this.muted || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        this.ws.send(event.data);
+      };
+      this.sourceNode.connect(this.workletNode);
+    }
 
     ws.onopen = () => {
       if (!this.closed) {
-        this.callbacks.onStateChange?.("connected");
+        this.callbacks.onStateChange?.("connected", micWarning);
       }
     };
 

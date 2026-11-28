@@ -388,7 +388,9 @@ export function DeviceVoiceTab({
                 <span className="inline-flex items-center gap-1">
                   <Speaker2Regular className="h-3.5 w-3.5" />
                   {audioState === "connected"
-                    ? t("浏览器实时语音已连接（8kHz PCM）")
+                    ? audioError
+                      ? `${t("浏览器语音已连接")} · ${audioError}`
+                      : t("浏览器实时语音已连接（8kHz PCM）")
                     : audioState === "connecting"
                       ? t("正在建立浏览器语音通道...")
                       : audioState === "error"

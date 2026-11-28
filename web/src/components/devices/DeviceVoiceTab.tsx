@@ -56,6 +56,8 @@ function callStateLabel(state: string | undefined, t: (key: string) => string): 
   switch (state) {
     case "dialing":
       return t("拨号中");
+    case "early_media":
+      return t("回铃音");
     case "ringing":
       return t("振铃中");
     case "active":
@@ -193,9 +195,13 @@ export function DeviceVoiceTab({
     [liveCalls],
   );
 
-  // Auto-start browser audio bridge when a VoWiFi call becomes active with media ready.
+  // Auto-start browser audio bridge when a VoWiFi call has early_media or active audio ready.
   useEffect(() => {
-    if (activeCall && activeCall.state === "active" && activeCall.media_ready) {
+    if (
+      activeCall &&
+      (activeCall.state === "active" || activeCall.state === "early_media") &&
+      activeCall.media_ready
+    ) {
       if (connectedCallIdRef.current !== activeCall.id) {
         void connectAudio(activeCall.id);
       }

@@ -215,7 +215,12 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 			}
 			if response.StatusCode >= 200 && response.StatusCode < 300 {
 				session.updateCallDialogFromResponse(call, response)
-				mediaErr := call.media.configureRemote(response.Body)
+				var mediaErr error
+				if len(response.Body) > 0 {
+					mediaErr = call.media.configureRemote(response.Body)
+				} else if !call.media.ready() {
+					mediaErr = errors.New("ims: remote SDP has no usable audio endpoint")
+				}
 				_ = session.sendACK(call)
 				if mediaErr != nil {
 					session.finishCall(call.callID, "failed", response.StatusCode, mediaErr.Error())
@@ -916,7 +921,7 @@ func (session *Session) CallMedia(_ context.Context, id string) (vowifi.CallMedi
 	if call == nil {
 		return nil, ErrCallNotFound
 	}
-	if call.public.State != "active" || call.media == nil || !call.media.ready() {
+	if (call.public.State != "active" && call.public.State != "early_media") || call.media == nil || !call.media.ready() {
 		return nil, ErrCallState
 	}
 	return call.media, nil

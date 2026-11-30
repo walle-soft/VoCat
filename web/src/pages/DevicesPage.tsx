@@ -13,6 +13,7 @@ import { DeviceEsimTab } from "../components/devices/DeviceEsimTab";
 import { DeviceAtTab } from "../components/devices/DeviceAtTab";
 import { DeviceUssdTab } from "../components/devices/DeviceUssdTab";
 import { DeviceConfigTab } from "../components/devices/DeviceConfigTab";
+import { DeviceVoiceTab } from "../components/devices/DeviceVoiceTab";
 import { CardPolicyPanel } from "../components/devices/CardPolicyPanel";
 import { DeviceAddDialog } from "../components/devices/DeviceAddDialog";
 import { E911SetupDialog } from "../components/devices/E911SetupDialog";
@@ -20,7 +21,7 @@ import { copyText, isDeviceOnline, isQmiControl, isRecoveringPhase, readEventStr
 import type { AddDeviceForm, DeviceDetail, LoadError } from "../components/devices/types";
 import { tf, useI18n } from "../lib/i18n";
 
-const VALID_TABS = new Set(["overview", "esim", "at", "ussd", "config", "card"]);
+const VALID_TABS = new Set(["overview", "voice", "esim", "at", "ussd", "config", "card"]);
 const CELLULAR_DATA_POLL_MS = 1000;
 const CELLULAR_DATA_DISABLE_UI_TIMEOUT_MS = 35000;
 const CELLULAR_DATA_ENABLE_UI_TIMEOUT_MS = 80000;
@@ -674,6 +675,7 @@ export default function DevicesPage() {
   const addAtLimit = deviceLimit > 0 && list.length >= deviceLimit;
   const tabItems = [
     { key: "overview", label: t("概览") },
+    { key: "voice", label: t("语音通话") },
     { key: "esim", label: t("eSIM") },
     { key: "at", label: t("AT 终端") },
     { key: "ussd", label: t("USSD") },
@@ -780,6 +782,14 @@ export default function DevicesPage() {
                 <Tabs tabs={tabItems} value={activeTab} onChange={handleTabChange} />
                 <div className="mt-5">
                   {activeTab === "overview" ? overviewNode : null}
+                  {activeTab === "voice" ? (
+                    <DeviceVoiceTab
+                      deviceId={detail.id}
+                      vowifiEnabled={detail.vowifiEnabled}
+                      imsReady={detail.vowifiRuntime?.imsReady}
+                      associatedNumber={detail.vowifiRuntime?.localPhone || detail.localPhone}
+                    />
+                  ) : null}
                   {activeTab === "esim" ? (
                     <DeviceEsimTab
                       deviceId={detail.id}

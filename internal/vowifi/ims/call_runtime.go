@@ -274,12 +274,20 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 	}
 	request, respond := call.invite, call.respond
 	session.callMu.Unlock()
+	sdpBody := call.media.answerSDP(session.localMediaIP())
+	extraHeaders := []string{
+		session.dialogContactHeader(),
+		"Allow: INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS",
+	}
+	if pani := session.pAccessNetworkInfo(); pani != "" {
+		extraHeaders = append(extraHeaders, "P-Access-Network-Info: "+pani)
+	}
 	response, err := buildSIPResponseWithBody(
 		request,
 		200,
 		session.fromTag,
-		call.media.answerSDP(session.localMediaIP()),
-		session.dialogContactHeader(),
+		sdpBody,
+		extraHeaders...,
 	)
 	if err != nil {
 		return vowifi.Call{}, err
@@ -290,7 +298,19 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 	session.setCallState(id, "active")
 	session.startSessionTimer(call, request.value("Session-Expires"))
 	if call.media.ready() {
+		session.ensureCallMediaRoute(call)
 		session.setCallMediaReady(id)
+	}
+	if session.provider != nil && session.provider.config.Logger != nil {
+		session.provider.config.Logger.Info("IMS incoming call answered",
+			"category", "call",
+			"device_id", session.request.DeviceID,
+			"call_id", id,
+			"codec", call.media.Codec(),
+			"media_ready", call.media.ready(),
+			"sdp_bytes", len(sdpBody),
+			"record_routes", len(request.values("Record-Route")),
+		)
 	}
 	session.callMu.Lock()
 	result := call.public
@@ -349,8 +369,14 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		session.callMu.Lock()
 		existing := session.calls[callID]
 		session.callMu.Unlock()
-		if existing != nil && existing.public.State == "active" {
-			return session.handleDialogOffer(request, respond, existing)
+		if existing != nil {
+			if existing.public.State == "active" {
+				return session.handleDialogOffer(request, respond, existing)
+			}
+			if existing.public.State == "ringing" {
+				session.sendIncoming180(existing, request, respond)
+				return true
+			}
 		}
 		number := identityNumber(request.value("From"))
 		target := headerURI(request.value("Contact"))
@@ -388,6 +414,12 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 				"device_id", session.request.DeviceID,
 				"caller", call.public.Number,
 				"call_id", call.public.ID,
+				"sdp_bytes", len(request.Body),
+				"require", safeSIPDiagnostic(request.value("Require")),
+				"supported", safeSIPDiagnostic(request.value("Supported")),
+				"record_routes", len(request.values("Record-Route")),
+				"codec", media.Codec(),
+				"media_ready", media.ready(),
 			)
 		}
 		if session.provider != nil && session.provider.config.OnIncomingCall != nil {
@@ -409,10 +441,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 				_ = session.provider.config.OnIncomingCall(ctx, receivedCall)
 			}()
 		}
-		response, err := buildSIPResponseWithBody(request, 180, session.fromTag, nil)
-		if err == nil {
-			_ = respond(response)
-		}
+		session.sendIncoming180(call, request, respond)
 		return true
 	case "PRACK":
 		response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
@@ -438,8 +467,19 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			if err := call.media.configureRemote(request.Body); err != nil {
 				session.finishCall(callID, "failed", 0, err.Error())
 			} else {
+				session.ensureCallMediaRoute(call)
 				session.setCallMediaReady(callID)
 			}
+		}
+		if session.provider != nil && session.provider.config.Logger != nil {
+			mediaReady := call != nil && call.media != nil && call.media.ready()
+			session.provider.config.Logger.Info("IMS incoming ACK received",
+				"category", "call",
+				"device_id", session.request.DeviceID,
+				"call_id", callID,
+				"sdp_bytes", len(request.Body),
+				"media_ready", mediaReady,
+			)
 		}
 		return true
 	case "CANCEL", "BYE":
@@ -749,6 +789,30 @@ func (session *Session) localMediaIP() net.IP {
 	return addressIP(localAddress)
 }
 
+func (session *Session) sendIncoming180(call *imsCall, request *sipRequest, respond func([]byte) error) {
+	if request == nil || respond == nil {
+		return
+	}
+	extraHeaders := []string{
+		session.dialogContactHeader(),
+		"Allow: INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS",
+	}
+	if pani := session.pAccessNetworkInfo(); pani != "" {
+		extraHeaders = append(extraHeaders, "P-Access-Network-Info: "+pani)
+	}
+	var body []byte
+	if strings.Contains(strings.ToLower(request.value("Require")), "100rel") {
+		extraHeaders = append(extraHeaders, "Require: 100rel", "RSeq: 1")
+		if call != nil && call.media != nil && len(request.Body) > 0 {
+			body = call.media.answerSDP(session.localMediaIP())
+		}
+	}
+	response, err := buildSIPResponseWithBody(request, 180, session.fromTag, body, extraHeaders...)
+	if err == nil {
+		_ = respond(response)
+	}
+}
+
 func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body []byte, extraHeaders ...string) ([]byte, error) {
 	reasons := map[int]string{180: "Ringing", 200: "OK", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
 	reason := reasons[status]
@@ -769,6 +833,11 @@ func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body 
 		lines = append(lines, "Via: "+value)
 	}
 	lines = append(lines, "From: "+from, "To: "+to, "Call-ID: "+callID, "CSeq: "+cseq)
+	if request.Method == "INVITE" && status >= 101 && status < 300 {
+		for _, rr := range request.values("Record-Route") {
+			lines = append(lines, "Record-Route: "+rr)
+		}
+	}
 	for _, header := range extraHeaders {
 		if strings.TrimSpace(header) != "" {
 			lines = append(lines, header)

@@ -15,10 +15,12 @@ import { createUnlockedAudioContext, VoiceAudioBridge, type VoiceAudioState } fr
 interface VoWiFiCallItem {
   id: string;
   direction?: string;
+  number?: string;
   peer?: string;
   state?: string;
   media_ready?: boolean;
   started_at?: string;
+  answered_at?: string;
   connected_at?: string;
   ended_at?: string;
   sip_status?: number;
@@ -308,7 +310,7 @@ export function DeviceVoiceTab({
 
   const activeDurationSec = useMemo(() => {
     if (!activeCall || activeCall.state !== "active") return 0;
-    const refTime = activeCall.connected_at || activeCall.started_at;
+    const refTime = activeCall.answered_at || activeCall.connected_at || activeCall.started_at;
     if (!refTime) return 0;
     const parsed = Date.parse(refTime);
     if (Number.isNaN(parsed)) return 0;
@@ -354,7 +356,7 @@ export function DeviceVoiceTab({
               {t("来电振铃")}
             </div>
             <div className="mt-0.5 font-mono text-lg font-semibold text-gray-900 dark:text-gray-100">
-              {incomingCall.peer || t("未知号码")}
+              {incomingCall.number || incomingCall.peer || t("未知号码")}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -384,7 +386,7 @@ export function DeviceVoiceTab({
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-mono text-lg font-semibold text-gray-900 dark:text-gray-100">
-                  {activeCall.peer || t("未知号码")}
+                  {activeCall.number || activeCall.peer || t("未知号码")}
                 </span>
                 <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-300">
                   {callStateLabel(activeCall.state, t)}

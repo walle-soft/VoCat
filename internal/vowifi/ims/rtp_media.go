@@ -41,6 +41,7 @@ type rtpMedia struct {
 	sampleRate      int
 	packetSamples   int
 	fmtp            string
+	remoteHasQoS    bool
 
 	writeMu       sync.Mutex
 	amrEnc        *amrwb.Encoder
@@ -188,7 +189,7 @@ func (media *rtpMedia) offerSDP(local net.IP) []byte {
 func (media *rtpMedia) answerSDP(local net.IP) []byte {
 	media.mu.RLock()
 	codec, payload, dtmfPT := media.codec, media.payloadType, media.dtmfPayloadType
-	rate, dtmfRate, fmtp := media.sampleRate, media.dtmfClockRate, media.fmtp
+	rate, dtmfRate, fmtp, hasQoS := media.sampleRate, media.dtmfClockRate, media.fmtp, media.remoteHasQoS
 	media.mu.RUnlock()
 	if codec == "" {
 		return media.offerSDP(local)
@@ -214,6 +215,14 @@ func (media *rtpMedia) answerSDP(local net.IP) []byte {
 		attrs = append(attrs,
 			fmt.Sprintf("a=rtpmap:%d telephone-event/%d", dtmfPT, dtmfRate),
 			fmt.Sprintf("a=fmtp:%d 0-15", dtmfPT),
+		)
+	}
+	if hasQoS {
+		attrs = append(attrs,
+			"a=curr:qos local sendrecv",
+			"a=curr:qos remote sendrecv",
+			"a=des:qos mandatory local sendrecv",
+			"a=des:qos optional remote sendrecv",
 		)
 	}
 	return media.buildSDP(local, formats, attrs)
@@ -489,6 +498,7 @@ func (media *rtpMedia) configureRemote(body []byte) error {
 	media.sampleRate = sampleRate
 	media.packetSamples = packetSamples
 	media.fmtp = fmtp
+	media.remoteHasQoS = strings.Contains(strings.ToLower(string(body)), "a=des:qos")
 	media.mu.Unlock()
 	return nil
 }

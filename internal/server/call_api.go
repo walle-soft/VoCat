@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"vocat/internal/modem"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
+	"vocat/internal/vowifi/ims"
 )
 
 const maxCallDuration = 10 * time.Minute
@@ -307,4 +309,162 @@ func parseCLCC(response modem.Response) []map[string]any {
 		result = append(result, call)
 	}
 	return result
+}
+
+
+func validDTMFDigits(value string) bool {
+	if len(value) == 0 || len(value) > 32 {
+		return false
+	}
+	for _, digit := range value {
+		if !((digit >= '0' && digit <= '9') || digit == '*' || digit == '#' || (digit >= 'A' && digit <= 'D') || (digit >= 'a' && digit <= 'd')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleCallDTMF(w http.ResponseWriter, r *http.Request, config store.Device) bool {
+	if !requireMethod(w, r, http.MethodPost) {
+		return true
+	}
+	var request struct {
+		CallID string `json:"call_id"`
+		Digits string `json:"digits"`
+	}
+	if err := s.decodeJSON(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return true
+	}
+	digits := strings.ToUpper(strings.TrimSpace(request.Digits))
+	if !validDTMFDigits(digits) {
+		writeError(w, http.StatusBadRequest, "invalid_dtmf", "digits must contain 1 to 32 valid DTMF characters (0-9, *, #, A-D)")
+		return true
+	}
+	transport := s.callTransport(config.ID)
+	if transport != "vowifi" {
+		writeError(w, http.StatusNotImplemented, "vowifi_dtmf_unavailable", "DTMF over RTP is only available for an active VoWiFi IMS call")
+		return true
+	}
+	callController, ok := s.vowifi.(VoWiFiCallController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "vowifi_voice_unavailable", "the active VoWiFi IMS session does not expose voice-call signalling")
+		return true
+	}
+	dtmfController, ok := s.vowifi.(VoWiFiCallDTMFController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "vowifi_dtmf_unavailable", "the active VoWiFi IMS session does not support DTMF")
+		return true
+	}
+	callID, err := resolveVoWiFiCallID(callController, config.ID, strings.TrimSpace(request.CallID), "active")
+	if err != nil {
+		writeError(w, http.StatusConflict, "vowifi_call_failed", err.Error())
+		return true
+	}
+	if err := dtmfController.SendDTMF(r.Context(), config.ID, callID, digits); err != nil {
+		switch {
+		case errors.Is(err, ims.ErrCallNotFound):
+			writeError(w, http.StatusNotFound, "vowifi_call_not_found", err.Error())
+		case errors.Is(err, ims.ErrCallState), errors.Is(err, ims.ErrDTMFUnsupported):
+			writeError(w, http.StatusConflict, "vowifi_dtmf_unavailable", err.Error())
+		default:
+			writeError(w, http.StatusBadGateway, "vowifi_dtmf_failed", err.Error())
+		}
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"accepted": true, "call_id": callID, "digits": digits, "transport": transport,
+		},
+	})
+	return true
+}
+
+func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config store.Device) bool {
+	if !requireMethod(w, r, http.MethodGet) {
+		return true
+	}
+	const callEventsWriteTimeout = 10 * time.Second
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+		s.logger.Debug("call events write deadline is controlled by the HTTP server", "error", err)
+	}
+	withWriteDeadline := func(writeFn func() error) error {
+		_ = controller.SetWriteDeadline(time.Now().Add(callEventsWriteTimeout))
+		err := writeFn()
+		_ = controller.SetWriteDeadline(time.Time{})
+		return err
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	snapshotPayload := func() []byte {
+		transport := s.callTransport(config.ID)
+		calls := []vowifi.Call{}
+		if transport == "vowifi" {
+			if vc, ok := s.vowifi.(VoWiFiCallController); ok {
+				if list, err := vc.Calls(config.ID); err == nil && list != nil {
+					calls = list
+				}
+			}
+		}
+		encoded, _ := json.Marshal(map[string]any{
+			"device_id": config.ID,
+			"transport": transport,
+			"calls":     calls,
+		})
+		return encoded
+	}
+
+	sendSnapshot := func(payload []byte) error {
+		return withWriteDeadline(func() error {
+			if _, err := w.Write([]byte("event: calls\ndata: ")); err != nil {
+				return err
+			}
+			if _, err := w.Write(payload); err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte("\n\n")); err != nil {
+				return err
+			}
+			return controller.Flush()
+		})
+	}
+
+	last := snapshotPayload()
+	if err := sendSnapshot(last); err != nil {
+		return true
+	}
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-heartbeat.C:
+			if err := withWriteDeadline(func() error {
+				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+					return err
+				}
+				return controller.Flush()
+			}); err != nil {
+				return true
+			}
+		case <-ticker.C:
+			current := snapshotPayload()
+			if string(current) != string(last) {
+				last = current
+				if err := sendSnapshot(current); err != nil {
+					return true
+				}
+			}
+		}
+	}
 }

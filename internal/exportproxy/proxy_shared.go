@@ -16,8 +16,12 @@ func dialTarget(ctx context.Context, address string, dialer *net.Dialer, resolve
 	if err != nil {
 		return nil, err
 	}
+	return dialHost(ctx, "tcp", host, port, dialer, resolver)
+}
+
+func dialHost(ctx context.Context, network, host, port string, dialer *net.Dialer, resolver *net.Resolver) (net.Conn, error) {
 	if ip := net.ParseIP(host); ip != nil {
-		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
 	ips, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -25,7 +29,7 @@ func dialTarget(ctx context.Context, address string, dialer *net.Dialer, resolve
 	}
 	var lastErr error
 	for _, ip := range ips {
-		connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.IP.String(), port))
+		connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
 		if err == nil {
 			return connection, nil
 		}

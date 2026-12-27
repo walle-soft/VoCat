@@ -50,6 +50,8 @@ Vocat 是一款面向 Quectel EC20/EC25 系列与中移物联 ML307 系列蜂窝
 | 运维 | 密码与 SSO 鉴权（Pocket ID、GitHub、Generic OAuth2）、CSRF 防护、访问策略、审计事件、实时日志、日志留存、健康检查、响应式布局、深色模式以及中英文应用界面。 |
 | 分发 | 静态 Linux 二进制、systemd 安装脚本、带 SHA-256 校验的自更新、Docker 镜像、GHCR 发布以及 GitHub Actions 发布构建。 |
 
+Linux 上的「导出代理」支持 HTTP 和 SOCKS5。需要 UDP 时，请选择 SOCKS5，并在客户端启用 UDP 转发。客户端通过配置的 TCP 端口发起 `UDP ASSOCIATE`，再向服务端返回的地址和临时 UDP 端口发送数据。防火墙和 NAT 需要允许客户端访问该端点。关闭 TCP 控制连接会释放中继端口。
+
 ## 支持的硬件
 
 Vocat 面向基于高通芯片的 Quectel 模组与中移物联 ML307 系列模组，这些模组需暴露兼容的 AT、QMI、串口与 USB 网络接口，包括：

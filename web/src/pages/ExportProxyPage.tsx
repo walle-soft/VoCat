@@ -26,6 +26,8 @@ interface ExportProxyStatus {
   error?: string;
 }
 
+const modeLabels = { socks5: "SOCKS5 (TCP + UDP)", http: "HTTP" };
+
 const emptyConfig = (): ExportProxyConfig => ({
   id: "",
   name: "",
@@ -179,7 +181,7 @@ export default function ExportProxyPage() {
                     <td className="px-4 py-3 font-semibold">{config.name}</td>
                     <td className="px-4 py-3">{device?.name || config.deviceId}</td>
                     <td className="px-4 py-3 font-mono text-xs">{config.interface}</td>
-                    <td className="px-4 py-3"><Tag type="primary">{config.mode.toUpperCase()}</Tag></td>
+                    <td className="px-4 py-3"><Tag type="primary">{modeLabels[config.mode]}</Tag></td>
                     <td className="px-4 py-3 font-mono text-xs">{status?.listen || `${config.listenHost}:${config.listenPort}`}</td>
                     <td className="px-4 py-3">{config.authEnabled ? config.username : t("无")}</td>
                     <td className="px-4 py-3">
@@ -223,7 +225,7 @@ export default function ExportProxyPage() {
           <label className="space-y-1.5 text-sm"><span>{t("名称")}</span><Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={t("例如：EC20 漫游出口")} /></label>
           <label className="space-y-1.5 text-sm"><span>{t("设备")}</span><Select value={form.deviceId} onChange={chooseDevice} options={devices.map((device) => ({ value: device.id, label: `${device.name || device.id} · ${device.interface}` }))} /></label>
           <label className="space-y-1.5 text-sm"><span>{t("网络接口")}</span><Input value={form.interface} readOnly disabled /></label>
-          <label className="space-y-1.5 text-sm"><span>{t("协议")}</span><Select value={form.mode} onChange={(value) => setForm({ ...form, mode: value as "http" | "socks5" })} options={[{ value: "socks5", label: "SOCKS5" }, { value: "http", label: "HTTP" }]} /></label>
+          <label className="space-y-1.5 text-sm"><span>{t("协议")}</span><Select value={form.mode} onChange={(value) => setForm({ ...form, mode: value as "http" | "socks5" })} options={[{ value: "socks5", label: modeLabels.socks5 }, { value: "http", label: modeLabels.http }]} /></label>
           <label className="space-y-1.5 text-sm"><span>{t("监听地址")}</span><Input value={form.listenHost} onChange={(event) => setForm({ ...form, listenHost: event.target.value })} /></label>
           <label className="space-y-1.5 text-sm"><span>{t("端口")}</span><Input type="number" min={1} max={65535} value={form.listenPort} onChange={(event) => setForm({ ...form, listenPort: Number(event.target.value) })} /></label>
           <div className="flex items-center justify-between rounded-lg border border-gray-200 px-3 py-2 dark:border-white/10"><span className="text-sm">{t("代理认证")}</span><Switch checked={form.authEnabled} onChange={(authEnabled) => setForm({ ...form, authEnabled })} /></div>

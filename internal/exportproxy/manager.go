@@ -449,6 +449,8 @@ func (manager *Manager) stopLocked(id string) {
 }
 
 func (manager *Manager) serve(listener net.Listener, config Config) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // Stop UDP associations when this listener closes.
 	dialer := boundDialer(config.Interface)
 	resolver := boundResolver(config.Interface)
 	for {
@@ -462,7 +464,7 @@ func (manager *Manager) serve(listener net.Listener, config Config) {
 			if config.Mode == "http" {
 				err = serveHTTP(client, config, &dialer, resolver)
 			} else {
-				err = serveSOCKS(client, config, &dialer, resolver)
+				err = serveSOCKS(ctx, client, config, &dialer, resolver)
 			}
 			if err != nil {
 				manager.logger.Debug("export proxy connection closed", "id", config.ID, "error", err)

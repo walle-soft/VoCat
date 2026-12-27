@@ -11,7 +11,7 @@ import (
 	"strconv"
 )
 
-func serveSOCKS(client net.Conn, config Config, dialer *net.Dialer, resolver *net.Resolver) error {
+func serveSOCKS(ctx context.Context, client net.Conn, config Config, dialer *net.Dialer, resolver *net.Resolver) error {
 	reader := bufio.NewReader(client)
 	version, err := reader.ReadByte()
 	if err != nil || version != 5 {
@@ -43,16 +43,19 @@ func serveSOCKS(client net.Conn, config Config, dialer *net.Dialer, resolver *ne
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return err
 	}
-	if header[0] != 5 || header[1] != 1 {
+	if header[0] != 5 || (header[1] != 1 && header[1] != 3) {
 		_ = writeSocksReply(client, 7)
-		return errors.New("only SOCKS5 CONNECT is supported")
+		return errors.New("unsupported SOCKS5 command")
 	}
 	host, port, err := readSocksAddress(reader, header[3])
 	if err != nil {
 		_ = writeSocksReply(client, 1)
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), proxyTimeout)
+	if header[1] == 3 {
+		return serveUDPAssociate(ctx, client, port, dialer, resolver)
+	}
+	ctx, cancel := context.WithTimeout(ctx, proxyTimeout)
 	target, err := dialTarget(ctx, net.JoinHostPort(host, strconv.Itoa(port)), dialer, resolver)
 	cancel()
 	if err != nil {
@@ -107,7 +110,7 @@ func hasMethod(methods []byte, wanted byte) bool {
 	return false
 }
 
-func readSocksAddress(reader *bufio.Reader, kind byte) (string, int, error) {
+func readSocksAddress(reader io.Reader, kind byte) (string, int, error) {
 	var host string
 	switch kind {
 	case 1:
@@ -117,11 +120,11 @@ func readSocksAddress(reader *bufio.Reader, kind byte) (string, int, error) {
 		}
 		host = net.IP(value).String()
 	case 3:
-		length, err := reader.ReadByte()
-		if err != nil {
+		var length [1]byte
+		if _, err := io.ReadFull(reader, length[:]); err != nil {
 			return "", 0, err
 		}
-		value := make([]byte, int(length))
+		value := make([]byte, int(length[0]))
 		if _, err := io.ReadFull(reader, value); err != nil {
 			return "", 0, err
 		}

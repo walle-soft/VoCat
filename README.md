@@ -50,6 +50,8 @@ The backend is written in Go, the interface is built with React and TypeScript, 
 | Operations | Password and SSO authentication (Pocket ID, GitHub, Generic OAuth2), CSRF protection, access policies, audit events, live logs, log retention, health checks, responsive layout, dark mode, and English/Chinese application UI. |
 | Distribution | Static Linux binaries, systemd installation script, self-update with SHA-256 verification, Docker image, GHCR publishing, and GitHub Actions release builds. |
 
+On Linux, Export Proxy supports HTTP and SOCKS5. For UDP, select SOCKS5 and enable UDP forwarding in the client. The client sends `UDP ASSOCIATE` over the configured TCP port, then sends datagrams to the returned address and temporary UDP port. Firewalls and NAT must allow the client to reach that endpoint. Closing the TCP control connection releases the relay port.
+
 ## Supported hardware
 
 Vocat targets Qualcomm-based Quectel and China Mobile ML307 series modules that expose compatible AT, QMI, serial, and USB networking interfaces, including:
